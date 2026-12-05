@@ -1,0 +1,6 @@
+numpy>=1.24
+nibabel>=5.0
+SimpleITK>=2.3
+pytest>=8.0
+# Optional deep learning accelerator backend (automatic fallback to NumPy 3D backend if absent):
+# torch>=2.1

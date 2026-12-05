@@ -1,0 +1,32 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Testing / tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Model checkpoints, datasets, and generated outputs
+checkpoints/
+outputs/
+data/raw/
+data/processed/
+*.nii
+*.nii.gz
+*.dcm
+*.pt
+*.pth
+*.npz

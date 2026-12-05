@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "missed-lung-nodule-baseline"
+version = "0.1.0"
+description = "Baseline 3D CT analysis models to distinguish missed vs. detected lung nodules from clinical CT images"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+medical = [
+    "nibabel>=5.0",
+    "SimpleITK>=2.3",
+]
+torch = [
+    "torch>=2.1",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.5",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
