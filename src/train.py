@@ -1,9 +1,4 @@
-"""Training, validation, evaluation, and case-analysis pipeline for the lung nodule baselines.
-
-Can be run either on a clinical CT manifest CSV (`--manifest path/to/manifest.csv`) or in
-self-contained synthetic verification mode (`python -m src.train`) before clinical datasets
-are attached.
-"""
+"""Training, validation, evaluation, and case-analysis entry point for CT nodule datasets."""
 
 from __future__ import annotations
 
@@ -17,7 +12,6 @@ import numpy as np
 from src.dataset import (
     MissedNoduleDataset,
     NoduleManifestRecord,
-    generate_synthetic_dataset,
     load_manifest_csv,
     patient_stratified_split,
 )
@@ -56,7 +50,7 @@ def train_radiomics_baseline(
     lr: float = 0.03,
     seed: int = 42,
 ) -> RadiomicsBaselineModel:
-    """Train the interpretable 3D Radiomics + Contextual baseline classifier."""
+    """Train the interpretable 3D Radiomics + Mask-Guided baseline classifier."""
     model = RadiomicsBaselineModel(seed=seed)
     train_batches = list(train_ds.iter_batches(batch_size=len(train_ds), shuffle=False))
     feats = model.extract_batch_features(train_batches[0])
@@ -134,7 +128,6 @@ def train_dual_scale_3d_cnn(
     """Train the primary Dual-Scale 3D CNN with balanced mini-batches and validation early stopping."""
     model = DualScale3DCNN(backend=backend, seed=seed)  # type: ignore[arg-type]
 
-    # Fit feature normalizer on non-augmented training pass
     was_aug = train_ds.augment
     train_ds.augment = False
     init_batches = list(train_ds.iter_batches(batch_size=batch_size, shuffle=False))
@@ -155,7 +148,6 @@ def train_dual_scale_3d_cnn(
 
     for epoch in range(1, epochs + 1):
         batch_losses: list[float] = []
-        # Cosine-style learning rate decay
         curr_lr = lr * (0.5 * (1.0 + float(np.cos(np.pi * (epoch - 1) / max(epochs, 1)))))
         curr_lr = max(curr_lr, lr * 0.15)
 
@@ -199,10 +191,10 @@ def train_dual_scale_3d_cnn(
 
 
 def run_training_pipeline(
-    manifest_path: str | Path | None = None,
+    manifest_path: str | Path,
     output_dir: str | Path = "outputs",
     checkpoint_dir: str | Path = "checkpoints",
-    num_synthetic_patients: int = 75,
+    mask_cache_dir: str = "data/masks",
     epochs: int = 25,
     batch_size: int = 16,
     backend: str = "auto",
@@ -214,49 +206,29 @@ def run_training_pipeline(
     out_path.mkdir(parents=True, exist_ok=True)
     ckpt_path.mkdir(parents=True, exist_ok=True)
 
-    if manifest_path is not None:
-        records = load_manifest_csv(manifest_path)
-        in_memory_volumes: dict[str, np.ndarray] = {}
-    else:
-        records, in_memory_volumes = generate_synthetic_dataset(
-            num_patients=num_synthetic_patients,
-            nodules_per_patient=(1, 2),
-            seed=seed,
-        )
-
+    records = load_manifest_csv(manifest_path)
     train_recs, val_recs, test_recs = patient_stratified_split(
         records, val_fraction=0.18, test_fraction=0.22, seed=seed
     )
 
-    cfg = PreprocessConfig()
-    train_ds = MissedNoduleDataset(
-        train_recs, in_memory_volumes=in_memory_volumes, config=cfg, augment=True, seed=seed
-    )
-    train_eval_ds = MissedNoduleDataset(
-        train_recs, in_memory_volumes=in_memory_volumes, config=cfg, augment=False, seed=seed
-    )
-    val_ds = MissedNoduleDataset(
-        val_recs, in_memory_volumes=in_memory_volumes, config=cfg, augment=False, seed=seed
-    )
-    test_ds = MissedNoduleDataset(
-        test_recs, in_memory_volumes=in_memory_volumes, config=cfg, augment=False, seed=seed
-    )
+    cfg = PreprocessConfig(mask_cache_dir=mask_cache_dir)
+    train_ds = MissedNoduleDataset(train_recs, config=cfg, augment=True, seed=seed)
+    train_eval_ds = MissedNoduleDataset(train_recs, config=cfg, augment=False, seed=seed)
+    val_ds = MissedNoduleDataset(val_recs, config=cfg, augment=False, seed=seed)
+    test_ds = MissedNoduleDataset(test_recs, config=cfg, augment=False, seed=seed)
 
-    # 1. Train Interpretable 3D Radiomics Baseline
     rad_model = train_radiomics_baseline(train_eval_ds, val_ds, epochs=45, seed=seed)
     val_y, rad_val_p, _ = _collect_dataset_predictions(rad_model, val_ds)
     rad_thr = find_optimal_threshold(val_y, rad_val_p)
     _, rad_test_p, test_records_ordered = _collect_dataset_predictions(rad_model, test_ds)
     rad_eval = evaluate_predictions(test_records_ordered, rad_test_p, threshold=rad_thr, seed=seed)
 
-    # 2. Train 2.5D Multi-View Baseline
     mv_model = train_25d_baseline(train_eval_ds, val_ds, epochs=45, seed=seed)
     _, mv_val_p, _ = _collect_dataset_predictions(mv_model, val_ds)
     mv_thr = find_optimal_threshold(val_y, mv_val_p)
     _, mv_test_p, _ = _collect_dataset_predictions(mv_model, test_ds)
     mv_eval = evaluate_predictions(test_records_ordered, mv_test_p, threshold=mv_thr, seed=seed)
 
-    # 3. Train Primary Dual-Scale 3D CNN
     ckpt_ext = ".pt" if backend == "torch" else ".npz"
     best_ckpt_file = ckpt_path / f"dual_scale_3d_cnn_best{ckpt_ext}"
     cnn_model, cnn_history = train_dual_scale_3d_cnn(
@@ -273,7 +245,6 @@ def run_training_pipeline(
     test_y, cnn_test_p, _ = _collect_dataset_predictions(cnn_model, test_ds)
     cnn_eval = evaluate_predictions(test_records_ordered, cnn_test_p, threshold=cnn_thr, seed=seed)
 
-    # 4. Right vs. Wrong Case Analysis & 3D Grad-CAM Saliency Analysis
     case_report = analyze_predictions_and_cases(
         test_records_ordered,
         cnn_test_p,
@@ -331,42 +302,28 @@ def main() -> None:
     parser.add_argument(
         "--manifest",
         type=str,
-        default=None,
-        help="Path to clinical CT nodule manifest CSV. If omitted, runs on synthetic 3D CT data.",
+        required=True,
+        help="Path to clinical CT nodule manifest CSV (including volume_path and optional mask_path / mask_url).",
     )
     parser.add_argument("--output-dir", type=str, default="outputs")
     parser.add_argument("--checkpoint-dir", type=str, default="checkpoints")
+    parser.add_argument("--mask-cache-dir", type=str, default="data/masks")
     parser.add_argument("--epochs", type=int, default=25)
     parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--patients", type=int, default=75)
     parser.add_argument("--backend", type=str, default="auto", choices=["auto", "numpy", "torch"])
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
-    results = run_training_pipeline(
+    run_training_pipeline(
         manifest_path=args.manifest,
         output_dir=args.output_dir,
         checkpoint_dir=args.checkpoint_dir,
-        num_synthetic_patients=args.patients,
+        mask_cache_dir=args.mask_cache_dir,
         epochs=args.epochs,
         batch_size=args.batch_size,
         backend=args.backend,
         seed=args.seed,
     )
-
-    models_summary = results["summary"]["models"]
-    print("\n=== Test Set Model Comparison (Missed vs. Detected Lung Nodules) ===")
-    for name, report in models_summary.items():
-        ov = report["overall"]
-        ci = report["bootstrap_95ci"]["auroc_95ci"]
-        print(
-            f"- {name:24s} | AUROC: {ov['auroc']:.3f} (95% CI: {ci[0]:.3f}-{ci[1]:.3f}) "
-            f"| AUPRC: {ov['auprc']:.3f} | Sens: {ov['sensitivity']:.3f} | Spec: {ov['specificity']:.3f}"
-        )
-
-    print("\n=== Key Insights from Right & Wrong Predictions ===")
-    for finding in results["case_analysis"]["clinical_findings"]:
-        print(f"* {finding}")
 
 
 if __name__ == "__main__":

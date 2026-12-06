@@ -1,4 +1,4 @@
-"""Dataset management, patient-level stratified splitting, and synthetic CT nodule generation."""
+"""Dataset manifest loader, online mask resolution, and patient-level stratified splitting."""
 
 from __future__ import annotations
 
@@ -15,12 +15,13 @@ from src.preprocessing import (
     augment_3d_crops,
     extract_multiscale_nodule_crops,
     load_ct_volume,
+    load_mask_volume,
 )
 
 
 @dataclass
 class NoduleManifestRecord:
-    """Metadata and clinical annotations for a single lung nodule on a CT scan."""
+    """Metadata, CT path, and local/online segmentation mask reference for a lung nodule."""
 
     nodule_id: str
     patient_id: str
@@ -28,6 +29,8 @@ class NoduleManifestRecord:
     center_zyx: tuple[float, float, float]
     spacing_zyx: tuple[float, float, float] = (1.0, 1.0, 1.0)
     volume_path: str | None = None
+    mask_path: str | None = None
+    mask_url: str | None = None
     diameter_mm: float = 8.0
     attenuation_type: str = "solid"  # "solid", "part_solid", "ground_glass"
     location_zone: str = "peripheral"  # "peripheral", "central", "juxtavascular", "juxtapleural"
@@ -62,6 +65,8 @@ def save_manifest_csv(records: list[NoduleManifestRecord], csv_path: str | Path)
         "spacing_y",
         "spacing_x",
         "volume_path",
+        "mask_path",
+        "mask_url",
         "diameter_mm",
         "attenuation_type",
         "location_zone",
@@ -84,6 +89,8 @@ def save_manifest_csv(records: list[NoduleManifestRecord], csv_path: str | Path)
                     "spacing_y": r.spacing_zyx[1],
                     "spacing_x": r.spacing_zyx[2],
                     "volume_path": r.volume_path or "",
+                    "mask_path": r.mask_path or "",
+                    "mask_url": r.mask_url or "",
                     "diameter_mm": r.diameter_mm,
                     "attenuation_type": r.attenuation_type,
                     "location_zone": r.location_zone,
@@ -116,6 +123,8 @@ def load_manifest_csv(csv_path: str | Path) -> list[NoduleManifestRecord]:
                         float(row.get("spacing_x", 1.0)),
                     ),
                     volume_path=row.get("volume_path") or None,
+                    mask_path=row.get("mask_path") or None,
+                    mask_url=row.get("mask_url") or None,
                     diameter_mm=float(row.get("diameter_mm", 8.0)),
                     attenuation_type=str(row.get("attenuation_type", "solid")),
                     location_zone=str(row.get("location_zone", "peripheral")),
@@ -196,8 +205,12 @@ def patient_stratified_kfold(
     for rec in records:
         patient_to_records.setdefault(rec.patient_id, []).append(rec)
 
-    pos_patients = [pid for pid, recs in patient_to_records.items() if any(r.label == 1 for r in recs)]
-    neg_patients = [pid for pid, recs in patient_to_records.items() if all(r.label == 0 for r in recs)]
+    pos_patients = [
+        pid for pid, recs in patient_to_records.items() if any(r.label == 1 for r in recs)
+    ]
+    neg_patients = [
+        pid for pid, recs in patient_to_records.items() if all(r.label == 0 for r in recs)
+    ]
     rng.shuffle(pos_patients)
     rng.shuffle(neg_patients)
 
@@ -215,18 +228,20 @@ def patient_stratified_kfold(
 
 
 class MissedNoduleDataset:
-    """Dataset wrapper that prepares multi-scale 3D CT patches and 2.5D views per nodule."""
+    """Dataset loader that prepares multi-scale 3D CT patches, online/local 3D masks, and 2.5D views."""
 
     def __init__(
         self,
         records: list[NoduleManifestRecord],
         in_memory_volumes: dict[str, np.ndarray] | None = None,
+        in_memory_masks: dict[str, np.ndarray] | None = None,
         config: PreprocessConfig | None = None,
         augment: bool = False,
         seed: int = 42,
     ) -> None:
         self.records = list(records)
         self.in_memory_volumes = in_memory_volumes or {}
+        self.in_memory_masks = in_memory_masks or {}
         self.config = config or PreprocessConfig()
         self.augment = augment
         self.rng = np.random.default_rng(seed)
@@ -250,6 +265,20 @@ class MissedNoduleDataset:
             f"Record {record.nodule_id} has neither an in-memory volume nor a valid volume_path."
         )
 
+    def _load_raw_mask(self, record: NoduleManifestRecord) -> np.ndarray | None:
+        """Load 3D lung/nodule mask from memory, local path, or online URL if specified."""
+        if record.nodule_id in self.in_memory_masks:
+            return self.in_memory_masks[record.nodule_id]
+        if record.mask_path and record.mask_path in self.in_memory_masks:
+            return self.in_memory_masks[record.mask_path]
+        if record.mask_path:
+            mask_vol, _ = load_mask_volume(record.mask_path, cache_dir=self.config.mask_cache_dir)
+            return mask_vol
+        if record.mask_url:
+            mask_vol, _ = load_mask_volume(record.mask_url, cache_dir=self.config.mask_cache_dir)
+            return mask_vol
+        return None
+
     def get_sample(self, idx: int) -> tuple[NoduleSampleCrops, int, NoduleManifestRecord]:
         """Return (prepared_crops, label, manifest_record) for index `idx`."""
         record = self.records[idx]
@@ -262,10 +291,12 @@ class MissedNoduleDataset:
                 int(self.rng.integers(-j, j + 1)),
             )
             vol, spacing = self._load_raw_volume(record)
+            mask = self._load_raw_mask(record)
             crops = extract_multiscale_nodule_crops(
                 vol,
                 spacing_zyx=spacing,
                 center_zyx=record.center_zyx,
+                mask_zyx=mask,
                 config=self.config,
                 center_offset_zyx=offset,
             )
@@ -278,10 +309,12 @@ class MissedNoduleDataset:
 
         if record.nodule_id not in self._base_cache:
             vol, spacing = self._load_raw_volume(record)
+            mask = self._load_raw_mask(record)
             self._base_cache[record.nodule_id] = extract_multiscale_nodule_crops(
                 vol,
                 spacing_zyx=spacing,
                 center_zyx=record.center_zyx,
+                mask_zyx=mask,
                 config=self.config,
                 center_offset_zyx=(0, 0, 0),
             )
@@ -301,7 +334,7 @@ class MissedNoduleDataset:
         shuffle: bool = True,
         balanced_sampling: bool = False,
     ) -> Iterator[dict[str, np.ndarray | list[NoduleManifestRecord]]]:
-        """Yield mini-batches of multi-scale 3D crops, 2.5D views, coordinates, and labels."""
+        """Yield mini-batches of multi-scale 3D crops, 3D masks, 2.5D views, coordinates, and labels."""
         n = len(self.records)
         if n == 0:
             return
@@ -327,7 +360,9 @@ class MissedNoduleDataset:
 
         for start in range(0, len(indices), batch_size):
             batch_ids = indices[start : start + batch_size]
-            locals_list, contexts_list, views_list, coords_list, labels_list, recs_list = (
+            locals_list, contexts_list, lmask_list, cmask_list, views_list, coords_list, labels_list, recs_list = (
+                [],
+                [],
                 [],
                 [],
                 [],
@@ -339,6 +374,8 @@ class MissedNoduleDataset:
                 crops, label, rec = self.get_sample(int(idx))
                 locals_list.append(crops.local_crop[np.newaxis, ...])  # (1, D, H, W)
                 contexts_list.append(crops.context_crop[np.newaxis, ...])  # (1, D, H, W)
+                lmask_list.append(crops.local_mask[np.newaxis, ...])  # (1, D, H, W)
+                cmask_list.append(crops.context_mask[np.newaxis, ...])  # (1, D, H, W)
                 views_list.append(crops.views_25d)  # (6, H, W)
                 coords_list.append(crops.rel_coords_zyx)  # (3,)
                 labels_list.append(label)
@@ -347,180 +384,10 @@ class MissedNoduleDataset:
             yield {
                 "local_crop": np.stack(locals_list, axis=0).astype(np.float32),
                 "context_crop": np.stack(contexts_list, axis=0).astype(np.float32),
+                "local_mask": np.stack(lmask_list, axis=0).astype(np.float32),
+                "context_mask": np.stack(cmask_list, axis=0).astype(np.float32),
                 "views_25d": np.stack(views_list, axis=0).astype(np.float32),
                 "rel_coords": np.stack(coords_list, axis=0).astype(np.float32),
                 "labels": np.array(labels_list, dtype=np.float32),
                 "records": recs_list,
             }
-
-
-def generate_synthetic_dataset(
-    num_patients: int = 60,
-    nodules_per_patient: tuple[int, int] = (1, 2),
-    volume_shape: tuple[int, int, int] = (72, 72, 72),
-    missed_rate: float = 0.40,
-    seed: int = 42,
-    save_dir: str | Path | None = None,
-) -> tuple[list[NoduleManifestRecord], dict[str, np.ndarray]]:
-    """Generate a realistic synthetic 3D lung CT dataset for testing and baseline validation.
-
-    Models key radiological patterns associated with missed vs. detected lung nodules:
-    - Missed nodules (label=1) tend to be smaller (<7 mm), subsolid/ground-glass
-      (-650 to -380 HU), or camouflaged by adjacent vessels/hilar structures
-      (juxtavascular / central).
-    - Detected nodules (label=0) tend to be larger (7-16 mm), higher-density solid
-      (-80 to +60 HU), and well-isolated in peripheral lung parenchyma.
-    - Includes ~8% non-image clinical exceptions (e.g., visually conspicuous nodules
-      missed due to 'satisfaction of search', or subtle nodules caught by an alert reader)
-      to test error analysis and explainability.
-    """
-    rng = np.random.default_rng(seed)
-    records: list[NoduleManifestRecord] = []
-    volumes: dict[str, np.ndarray] = {}
-
-    out_dir = Path(save_dir) if save_dir is not None else None
-    if out_dir is not None:
-        (out_dir / "volumes").mkdir(parents=True, exist_ok=True)
-
-    vz, vy, vx = volume_shape
-    zz, yy, xx = np.ogrid[:vz, :vy, :vx]
-
-    nodule_counter = 0
-    for p_idx in range(num_patients):
-        patient_id = f"PAT_{p_idx + 1:03d}"
-        patient_is_missed_group = rng.random() < missed_rate
-        n_nodules = int(rng.integers(nodules_per_patient[0], nodules_per_patient[1] + 1))
-
-        for _ in range(n_nodules):
-            nodule_counter += 1
-            nodule_id = f"NOD_{nodule_counter:04d}"
-            label = 1 if patient_is_missed_group else 0
-
-            # 8% chance of non-image factor exception (satisfaction of search or expert catch)
-            is_exception = rng.random() < 0.08
-            visual_missed_profile = (label == 1 and not is_exception) or (
-                label == 0 and is_exception
-            )
-
-            if visual_missed_profile:
-                diameter_mm = float(rng.uniform(4.2, 7.8))
-                attenuation_type = str(
-                    rng.choice(["ground_glass", "part_solid", "solid"], p=[0.50, 0.30, 0.20])
-                )
-                location_zone = str(
-                    rng.choice(
-                        ["juxtavascular", "central", "juxtapleural", "peripheral"],
-                        p=[0.42, 0.30, 0.16, 0.12],
-                    )
-                )
-                slice_thickness_mm = float(rng.choice([1.0, 1.25, 2.5, 3.0], p=[0.25, 0.25, 0.30, 0.20]))
-                clinical_note = (
-                    "expert_caught_subtle"
-                    if label == 0
-                    else "perceptual_subtle_or_camouflaged"
-                )
-            else:
-                diameter_mm = float(rng.uniform(7.5, 15.0))
-                attenuation_type = str(
-                    rng.choice(["solid", "part_solid", "ground_glass"], p=[0.72, 0.20, 0.08])
-                )
-                location_zone = str(
-                    rng.choice(
-                        ["peripheral", "juxtapleural", "juxtavascular", "central"],
-                        p=[0.60, 0.20, 0.12, 0.08],
-                    )
-                )
-                slice_thickness_mm = float(rng.choice([0.8, 1.0, 1.25, 2.5], p=[0.35, 0.35, 0.20, 0.10]))
-                clinical_note = (
-                    "satisfaction_of_search_or_fatigue"
-                    if label == 1
-                    else "conspicuous_detected"
-                )
-
-            # Base aerated lung parenchyma (-860 HU with physiological variation)
-            vol = rng.normal(-860.0, 32.0, size=volume_shape).astype(np.float32)
-
-            # Center of the nodule
-            cz = int(rng.integers(20, vz - 20))
-            cy = int(rng.integers(20, vy - 20))
-            cx = int(rng.integers(20, vx - 20))
-            radius = diameter_mm / 2.0
-
-            dist = np.sqrt((zz - cz) ** 2 + (yy - cy) ** 2 + (xx - cx) ** 2).astype(np.float32)
-
-            # Nodule HU density profile by attenuation subtype
-            if attenuation_type == "ground_glass":
-                peak_hu = float(rng.uniform(-620.0, -420.0))
-                envelope = np.exp(-0.5 * (dist / max(radius * 0.75, 1.0)) ** 2)
-                vol = vol + (peak_hu - (-860.0)) * envelope
-            elif attenuation_type == "part_solid":
-                gg_envelope = np.exp(-0.5 * (dist / max(radius * 0.85, 1.0)) ** 2)
-                solid_core = np.exp(-0.5 * (dist / max(radius * 0.42, 0.8)) ** 4)
-                vol = (
-                    vol
-                    + 340.0 * gg_envelope
-                    + float(rng.uniform(350.0, 480.0)) * solid_core
-                )
-            else:  # solid
-                solid_hu = float(rng.uniform(-40.0, 75.0))
-                profile = 1.0 / (1.0 + np.exp(np.clip((dist - radius) / 0.65, -40.0, 40.0)))
-                vol = vol * (1.0 - profile) + solid_hu * profile
-
-            # Extrinsic anatomical structures (vessels, hilar clutter, pleural wall)
-            if location_zone in ("juxtavascular", "central"):
-                # Tubular vessel passing immediately adjacent to the nodule
-                v_offset_y = float(rng.choice([-1.0, 1.0])) * (radius * 0.85)
-                v_radius = float(rng.uniform(1.8, 3.2))
-                vessel_dist = np.sqrt((yy - (cy + v_offset_y)) ** 2 + (xx - cx) ** 2)
-                vessel_mask = 1.0 / (1.0 + np.exp(np.clip((vessel_dist - v_radius) / 0.5, -40.0, 40.0)))
-                vol = np.maximum(vol, -860.0 + 900.0 * vessel_mask)
-
-                if location_zone == "central":
-                    # Additional hilar bifurcating branch / mediastinal soft tissue clutter
-                    branch_dist = np.sqrt(
-                        (zz - (cz + 2.0)) ** 2 + (xx - (cx - radius)) ** 2
-                    )
-                    branch_mask = 1.0 / (1.0 + np.exp(np.clip((branch_dist - 2.6) / 0.6, -40.0, 40.0)))
-                    vol = np.maximum(vol, -860.0 + 880.0 * branch_mask)
-
-            elif location_zone == "juxtapleural":
-                # Pleural chest wall slab near one side of the context window
-                wall_x = int(min(vx - 1, cx + round(radius + 2.0)))
-                vol[:, :, wall_x : min(vx, wall_x + 10)] = rng.normal(
-                    40.0, 20.0, size=vol[:, :, wall_x : min(vx, wall_x + 10)].shape
-                )
-
-            vol = np.clip(vol, -1024.0, 600.0).astype(np.float32)
-
-            vol_path_str: str | None = None
-            if out_dir is not None:
-                npz_path = out_dir / "volumes" / f"{nodule_id}.npz"
-                np.savez_compressed(
-                    npz_path,
-                    volume=vol,
-                    spacing_zyx=np.array([1.0, 1.0, 1.0], dtype=np.float32),
-                )
-                vol_path_str = str(npz_path)
-            else:
-                volumes[nodule_id] = vol
-
-            records.append(
-                NoduleManifestRecord(
-                    nodule_id=nodule_id,
-                    patient_id=patient_id,
-                    label=label,
-                    center_zyx=(float(cz), float(cy), float(cx)),
-                    spacing_zyx=(1.0, 1.0, 1.0),
-                    volume_path=vol_path_str,
-                    diameter_mm=round(diameter_mm, 2),
-                    attenuation_type=attenuation_type,
-                    location_zone=location_zone,
-                    slice_thickness_mm=slice_thickness_mm,
-                    clinical_note=clinical_note,
-                )
-            )
-
-    if out_dir is not None:
-        save_manifest_csv(records, out_dir / "manifest.csv")
-
-    return records, volumes

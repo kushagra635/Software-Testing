@@ -55,6 +55,8 @@ def compute_3d_saliency_map(
         crops.local_crop,
         crops.context_crop,
         crops.rel_coords_zyx,
+        local_mask=crops.local_mask,
+        context_mask=crops.context_mask,
     )
     dz, dy, dx = cam_3d.shape
     cz, cy, cx = dz / 2.0, dy / 2.0, dx / 2.0

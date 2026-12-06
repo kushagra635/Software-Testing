@@ -1,13 +1,10 @@
-"""Baseline models for distinguishing missed vs. detected lung nodules from CT images.
+"""Baseline models for distinguishing missed vs. detected lung nodules from CT images and masks.
 
 Implements the three complementary model families described in the project design:
-1. RadiomicsBaselineModel: Interpretable 3D quantitative CT feature extractor + classifier
+1. RadiomicsBaselineModel: Interpretable 3D quantitative CT + mask feature extractor & classifier
 2. MultiView25DBaseline: 2.5D orthogonal slice + Maximum Intensity Projection (MIP) model
 3. DualScale3DCNN: Primary two-stream 3D CNN processing both the local nodule patch (32^3)
-   and wider anatomical context patch (64^3 -> 32^3) fused with 3D relative lung coordinates.
-   Provides both a native PyTorch 3D ResNet (`TorchDualScale3DResNet`) when `torch` is
-   available and a self-contained differentiable NumPy 3D CNN backend so training, inference,
-   and 3D saliency mapping run in any Python environment.
+   and wider anatomical context patch (64^3 -> 32^3) with aligned 3D masks and lung coordinates.
 """
 
 from __future__ import annotations
@@ -80,18 +77,20 @@ def compute_loss_and_grad(
         dlogits = weights * (probs - y) / n
         return float(np.mean(loss_vec)), dlogits.astype(np.float32)
 
-    # Focal loss with class weighting
     pt = np.where(y == 1.0, p, 1.0 - p)
     alpha_t = np.where(y == 1.0, pos_weight / (1.0 + pos_weight), 1.0 / (1.0 + pos_weight))
     focal_weight = alpha_t * ((1.0 - pt) ** focal_gamma)
     bce = -(y * np.log(p) + (1.0 - y) * np.log(1.0 - p))
     loss_vec = focal_weight * bce
 
-    # Gradient of focal loss with respect to logits
     dp_dlogit = probs - y
     d_focal = alpha_t * (
         ((1.0 - pt) ** focal_gamma) * dp_dlogit
-        - focal_gamma * ((1.0 - pt) ** max(0.0, focal_gamma - 1.0)) * pt * bce * np.where(y == 1.0, 1.0 - p, -p)
+        - focal_gamma
+        * ((1.0 - pt) ** max(0.0, focal_gamma - 1.0))
+        * pt
+        * bce
+        * np.where(y == 1.0, 1.0 - p, -p)
     )
     return float(np.mean(loss_vec)), (d_focal / n).astype(np.float32)
 
@@ -100,27 +99,26 @@ def extract_3d_radiomics_features(
     local_crop: np.ndarray,
     context_crop: np.ndarray,
     rel_coords_zyx: np.ndarray,
+    local_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Extract 24 interpretable 3D radiomic and contextual features from normalized CT crops.
-
-    Assumes `local_crop` and `context_crop` are normalized to [0, 1] over the [-1000, +400] HU
-    lung window:
-      - -1000 HU -> 0.0
-      -  -700 HU -> 0.214 (lower ground-glass threshold)
-      -  -300 HU -> 0.500 (solid attenuation threshold)
-      -     0 HU -> 0.714 (water / soft-tissue attenuation)
-    """
+    """Extract 24 interpretable 3D radiomic and contextual features from CT crops and masks."""
     if local_crop.ndim == 4:
         local_crop = local_crop[0]
     if context_crop.ndim == 4:
         context_crop = context_crop[0]
+    if local_mask is not None and local_mask.ndim == 4:
+        local_mask = local_mask[0]
 
     dz, dy, dx = local_crop.shape
     cz, cy, cx = dz / 2.0, dy / 2.0, dx / 2.0
     zz, yy, xx = np.ogrid[:dz, :dy, :dx]
     dist = np.sqrt((zz - cz) ** 2 + (yy - cy) ** 2 + (xx - cx) ** 2)
 
-    core_mask = dist <= 5.0
+    if local_mask is not None and np.any(local_mask > 0.5):
+        core_mask = local_mask > 0.5
+    else:
+        core_mask = dist <= 5.0
+
     shell_mask = (dist > 4.0) & (dist <= 7.5)
     surround_mask = (dist > 8.0) & (dist <= 14.0)
 
@@ -139,35 +137,31 @@ def extract_3d_radiomics_features(
     contrast = core_mean - sur_mean
     cnr = contrast / max(np.sqrt(0.5 * (core_std**2 + sur_std**2)), 1e-3)
 
-    # Solid (> -300 HU => > 0.50) vs Ground-Glass ([-700, -300] HU => [0.214, 0.50])
-    inner_sphere = dist <= 6.5
-    inner_vals = local_crop[inner_sphere]
+    inner_vals = local_crop[core_mask]
     solid_frac = float(np.mean(inner_vals >= 0.50))
     gg_frac = float(np.mean((inner_vals >= 0.214) & (inner_vals < 0.50)))
 
-    # Estimated equivalent spherical diameter (voxels above background threshold 0.20)
-    lesion_mask = (local_crop >= 0.20) & (dist <= 10.0)
-    lesion_vol = float(np.sum(lesion_mask))
+    if local_mask is not None and np.any(local_mask > 0.5):
+        lesion_vol = float(np.sum(local_mask > 0.5))
+    else:
+        lesion_vol = float(np.sum((local_crop >= 0.20) & (dist <= 10.0)))
     eq_diameter = float(2.0 * ((3.0 * max(lesion_vol, 1.0) / (4.0 * np.pi)) ** (1.0 / 3.0)))
 
-    # 3D spatial gradient magnitude for border definition / spiculation
     gz, gy, gx = np.gradient(local_crop)
     grad_mag = np.sqrt(gz**2 + gy**2 + gx**2)
     edge_mean = float(np.mean(grad_mag[shell_mask]))
     edge_std = float(np.std(grad_mag[shell_mask]))
 
-    # Spherical compactness: ratio of core density to outer shell density
     shell_vals = local_crop[shell_mask]
     compactness = float(core_mean / max(float(np.mean(shell_vals)), 0.05))
-
-    # Juxtavascular / pleural attachment index: high-attenuation structures in outer surround
     attachment_index = float(np.mean(surround_vals >= 0.45))
 
-    # Context crop statistics
     ctx_mean = float(np.mean(context_crop))
     ctx_std = float(np.std(context_crop))
     ctx_z_var = float(np.mean(np.var(context_crop, axis=0)))
-    ctx_xy_var = float(0.5 * (np.mean(np.var(context_crop, axis=1)) + np.mean(np.var(context_crop, axis=2))))
+    ctx_xy_var = float(
+        0.5 * (np.mean(np.var(context_crop, axis=1)) + np.mean(np.var(context_crop, axis=2)))
+    )
     anisotropy = ctx_z_var / max(ctx_xy_var, 1e-5)
 
     coords = np.asarray(rel_coords_zyx, dtype=np.float32).ravel()
@@ -203,7 +197,7 @@ def extract_3d_radiomics_features(
 
 
 class RadiomicsBaselineModel:
-    """Interpretable 3D Radiomics + Nonlinear Regularized Classifier Baseline."""
+    """Interpretable 3D Radiomics + Mask-Guided Classifier Baseline."""
 
     def __init__(
         self,
@@ -223,7 +217,6 @@ class RadiomicsBaselineModel:
         self.feat_mean = np.zeros(in_dim, dtype=np.float32)
         self.feat_std = np.ones(in_dim, dtype=np.float32)
 
-        # Residual linear + 2-layer MLP head so linear feature importances and nonlinear interactions both work
         self.w_linear = self.rng.normal(0.0, 0.08, size=(in_dim,)).astype(np.float32)
         self.w1 = self.rng.normal(0.0, np.sqrt(2.0 / in_dim), size=(in_dim, hidden_dim)).astype(
             np.float32
@@ -238,8 +231,14 @@ class RadiomicsBaselineModel:
         locals_b = batch["local_crop"]
         contexts_b = batch["context_crop"]
         coords_b = batch["rel_coords"]
+        lmasks_b = batch.get("local_mask")
         feats = [
-            extract_3d_radiomics_features(locals_b[i], contexts_b[i], coords_b[i])
+            extract_3d_radiomics_features(
+                locals_b[i],
+                contexts_b[i],
+                coords_b[i],
+                local_mask=lmasks_b[i] if lmasks_b is not None else None,
+            )
             for i in range(len(locals_b))
         ]
         return np.stack(feats, axis=0).astype(np.float32)
@@ -288,7 +287,6 @@ class RadiomicsBaselineModel:
         return loss
 
     def get_feature_importances(self) -> dict[str, float]:
-        """Return signed effective feature weights showing association with missed nodules."""
         eff_weights = self.w_linear + (self.w1 @ self.w2)
         return {
             name: round(float(w), 4)
@@ -317,14 +315,13 @@ class MultiView25DBaseline:
         self.pos_weight = pos_weight
         self.rng = np.random.default_rng(seed)
 
-        # 6 views x 6 concentric/gradient descriptors + 3 relative coordinates = 39 features
         self.in_dim = 39
         self.feat_mean = np.zeros(self.in_dim, dtype=np.float32)
         self.feat_std = np.ones(self.in_dim, dtype=np.float32)
 
-        self.w1 = self.rng.normal(0.0, np.sqrt(2.0 / self.in_dim), size=(self.in_dim, hidden_dim)).astype(
-            np.float32
-        )
+        self.w1 = self.rng.normal(
+            0.0, np.sqrt(2.0 / self.in_dim), size=(self.in_dim, hidden_dim)
+        ).astype(np.float32)
         self.b1 = np.zeros(hidden_dim, dtype=np.float32)
         self.w2 = self.rng.normal(0.0, np.sqrt(2.0 / hidden_dim), size=(hidden_dim,)).astype(
             np.float32
@@ -333,7 +330,6 @@ class MultiView25DBaseline:
 
     @staticmethod
     def extract_25d_descriptors(views_25d: np.ndarray, rel_coords: np.ndarray) -> np.ndarray:
-        """Extract radial ring and edge descriptors from each of the 6 2.5D views."""
         batch_size, n_views, h, w = views_25d.shape
         cy, cx = h / 2.0, w / 2.0
         yy, xx = np.ogrid[:h, :w]
@@ -435,12 +431,12 @@ if HAS_TORCH:
             return out
 
     class _ResNet3DStream(nn.Module):
-        """Single 3D ResNet stream encoding a 32x32x32 volumetric CT crop."""
+        """Single 3D ResNet stream encoding a 2-channel (CT + 3D mask) volumetric crop."""
 
-        def __init__(self, base_channels: int = 16) -> None:
+        def __init__(self, in_channels: int = 2, base_channels: int = 16) -> None:
             super().__init__()
             self.stem = nn.Sequential(
-                nn.Conv3d(1, base_channels, kernel_size=3, stride=1, padding=1, bias=False),
+                nn.Conv3d(in_channels, base_channels, kernel_size=3, stride=1, padding=1, bias=False),
                 nn.BatchNorm3d(base_channels),
                 nn.ReLU(inplace=True),
             )
@@ -462,12 +458,12 @@ if HAS_TORCH:
             return pooled
 
     class TorchDualScale3DResNet(nn.Module):
-        """Two-Stream 3D ResNet fusing local nodule appearance, wider context, and 3D coords."""
+        """Two-Stream 3D ResNet fusing local (CT+mask), context (CT+mask), and 3D coordinates."""
 
         def __init__(self, base_channels: int = 16, dropout: float = 0.25) -> None:
             super().__init__()
-            self.local_stream = _ResNet3DStream(base_channels=base_channels)
-            self.context_stream = _ResNet3DStream(base_channels=base_channels)
+            self.local_stream = _ResNet3DStream(in_channels=2, base_channels=base_channels)
+            self.context_stream = _ResNet3DStream(in_channels=2, base_channels=base_channels)
             fusion_dim = self.local_stream.out_dim + self.context_stream.out_dim + 3
             self.classifier = nn.Sequential(
                 nn.Linear(fusion_dim, 64),
@@ -478,30 +474,19 @@ if HAS_TORCH:
 
         def forward(
             self,
-            local_crop: torch.Tensor,
-            context_crop: torch.Tensor,
+            local_input: torch.Tensor,
+            context_input: torch.Tensor,
             rel_coords: torch.Tensor,
         ) -> torch.Tensor:
-            local_emb = self.local_stream(local_crop)
-            context_emb = self.context_stream(context_crop)
+            local_emb = self.local_stream(local_input)
+            context_emb = self.context_stream(context_input)
             fused = torch.cat([local_emb, context_emb, rel_coords], dim=1)
             logits = self.classifier(fused).squeeze(-1)
             return logits
 
 
 def _build_3d_filter_bank() -> np.ndarray:
-    """Create a bank of 8 3D volumetric convolutional kernels (5x5x5) for local/context streams.
-
-    Kernels capture:
-    0: Central spherical Gaussian nodule detector (small scale)
-    1: Central spherical Gaussian nodule detector (medium scale)
-    2: 3D Laplacian of Gaussian (LoG) blob / contrast detector
-    3: 3D Spherical shell / boundary ring detector
-    4: Z-axis tubular vessel filter (elongated along Z, narrow in Y/X)
-    5: Y-axis tubular vessel filter
-    6: X-axis tubular vessel filter
-    7: 3D High-frequency edge / spiculation filter
-    """
+    """Create a bank of 8 3D volumetric convolutional kernels (5x5x5) for local/context streams."""
     k_size = 5
     c = k_size // 2
     zz, yy, xx = np.mgrid[:k_size, :k_size, :k_size].astype(np.float32) - c
@@ -525,15 +510,15 @@ def _build_3d_filter_bank() -> np.ndarray:
     return kernels
 
 
-def _conv3d_stride4_pool(volume_batch: np.ndarray, kernels: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _conv3d_stride4_pool(
+    volume_batch: np.ndarray, kernels: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
     """Apply 3D filter bank on 32x32x32 volumes at stride 4 -> (B, K, 8, 8, 8) feature maps."""
-    # volume_batch: (B, 1, 32, 32, 32)
     b_size = volume_batch.shape[0]
     padded = np.pad(volume_batch[:, 0], ((0, 0), (2, 2), (2, 2), (2, 2)), mode="edge")
     n_k = kernels.shape[0]
     feat_maps = np.zeros((b_size, n_k, 8, 8, 8), dtype=np.float32)
 
-    # Vectorized accumulation over 5x5x5 kernel offsets at stride 4
     for kz in range(5):
         for ky in range(5):
             for kx in range(5):
@@ -542,32 +527,22 @@ def _conv3d_stride4_pool(volume_batch: np.ndarray, kernels: np.ndarray) -> tuple
                     kz : kz + 32 : 4,
                     ky : ky + 32 : 4,
                     kx : kx + 32 : 4,
-                ]  # (B, 8, 8, 8)
+                ]
                 w = kernels[:, kz, ky, kx][np.newaxis, :, np.newaxis, np.newaxis, np.newaxis]
                 feat_maps += patch_slice[:, np.newaxis, :, :, :] * w
 
-    feat_maps = np.maximum(0.0, feat_maps)  # ReLU activation
+    feat_maps = np.maximum(0.0, feat_maps)
 
-    # Multi-region 3D pooling: central 4x4x4 core pool + outer 8x8x8 global pool + max pool
     core_map = feat_maps[:, :, 2:6, 2:6, 2:6]
     core_avg = np.mean(core_map, axis=(2, 3, 4))
     global_avg = np.mean(feat_maps, axis=(2, 3, 4))
     global_max = np.max(feat_maps, axis=(2, 3, 4))
-    pooled = np.concatenate([core_avg, global_avg, global_max], axis=1)  # (B, 3 * K)
+    pooled = np.concatenate([core_avg, global_avg, global_max], axis=1)
     return pooled.astype(np.float32), feat_maps
 
 
 class DualScale3DCNN:
-    """Primary Two-Stream 3D CNN Baseline for Missed vs. Detected Lung Nodule Classification.
-
-    Processes:
-      - Stream A: Local 3D nodule crop (1 x 32 x 32 x 32)
-      - Stream B: Wider anatomical context 3D crop (1 x 32 x 32 x 32)
-      - Auxiliary Fusion: 3D relative anatomical coordinates + multi-scale radiomic descriptors
-
-    Supports both PyTorch (`backend="torch"`) and self-contained NumPy (`backend="numpy"`)
-    execution, with automatic fallback to `"numpy"` if PyTorch is not installed.
-    """
+    """Primary Two-Stream 3D CNN Baseline for Missed vs. Detected Lung Nodule Classification."""
 
     def __init__(
         self,
@@ -591,8 +566,7 @@ class DualScale3DCNN:
         self.pos_weight = pos_weight
         self.rng = np.random.default_rng(seed)
 
-        self.kernels_3d = _build_3d_filter_bank()  # (8, 5, 5, 5)
-        # 24 local 3D conv features + 24 context 3D conv features + 24 radiomic/coord features = 72
+        self.kernels_3d = _build_3d_filter_bank()
         self.in_dim = 72
         self.feat_mean = np.zeros(self.in_dim, dtype=np.float32)
         self.feat_std = np.ones(self.in_dim, dtype=np.float32)
@@ -607,7 +581,6 @@ class DualScale3DCNN:
         ).astype(np.float32)
         self.b2 = np.float32(0.0)
 
-        # Adam optimizer state for the NumPy 3D CNN head
         self._step = 0
         self._m: dict[str, np.ndarray] = {}
         self._v: dict[str, np.ndarray] = {}
@@ -619,22 +592,46 @@ class DualScale3DCNN:
                 self.torch_model.parameters(), lr=1e-3, weight_decay=l2_reg
             )
 
+    @staticmethod
+    def _build_two_channel_inputs(
+        batch: dict[str, np.ndarray],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        local_c = batch["local_crop"]
+        context_c = batch["context_crop"]
+        l_mask = batch.get("local_mask", (local_c >= 0.20).astype(np.float32))
+        c_mask = batch.get("context_mask", (context_c >= 0.15).astype(np.float32))
+        return (
+            np.concatenate([local_c, l_mask], axis=1).astype(np.float32),
+            np.concatenate([context_c, c_mask], axis=1).astype(np.float32),
+        )
+
     def _extract_dual_stream_representation(
         self, batch: dict[str, np.ndarray]
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Compute local 3D stream features, context 3D stream features, and 3D feature maps."""
-        local_pooled, local_fmaps = _conv3d_stride4_pool(batch["local_crop"], self.kernels_3d)
-        context_pooled, context_fmaps = _conv3d_stride4_pool(
-            batch["context_crop"], self.kernels_3d
-        )
+        local_c = batch["local_crop"]
+        context_c = batch["context_crop"]
+        l_mask = batch.get("local_mask")
+        c_mask = batch.get("context_mask")
+
+        # Mask-attentive input modulation: emphasize foreground while preserving background context
+        mod_local = (
+            local_c * (0.65 + 0.35 * l_mask) if l_mask is not None else local_c
+        ).astype(np.float32)
+        mod_context = (
+            context_c * (0.65 + 0.35 * c_mask) if c_mask is not None else context_c
+        ).astype(np.float32)
+
+        local_pooled, local_fmaps = _conv3d_stride4_pool(mod_local, self.kernels_3d)
+        context_pooled, context_fmaps = _conv3d_stride4_pool(mod_context, self.kernels_3d)
         rad_feats = np.stack(
             [
                 extract_3d_radiomics_features(
-                    batch["local_crop"][i],
-                    batch["context_crop"][i],
+                    local_c[i],
+                    context_c[i],
                     batch["rel_coords"][i],
+                    local_mask=l_mask[i] if l_mask is not None else None,
                 )
-                for i in range(len(batch["local_crop"]))
+                for i in range(len(local_c))
             ],
             axis=0,
         )
@@ -664,14 +661,14 @@ class DualScale3DCNN:
         return (param - lr * m_hat / (np.sqrt(v_hat) + eps)).astype(np.float32)
 
     def train_step(self, batch: dict[str, np.ndarray], lr: float = 0.008) -> float:
-        """Execute one training update on a mini-batch and return scalar training loss."""
         labels = batch["labels"].astype(np.float32)
 
         if self.backend == "torch":
             self.torch_model.train()
             self.torch_optimizer.zero_grad()
-            local_t = torch.from_numpy(batch["local_crop"])
-            context_t = torch.from_numpy(batch["context_crop"])
+            local_2ch, context_2ch = self._build_two_channel_inputs(batch)
+            local_t = torch.from_numpy(local_2ch)
+            context_t = torch.from_numpy(context_2ch)
             coords_t = torch.from_numpy(batch["rel_coords"])
             labels_t = torch.from_numpy(labels)
 
@@ -690,7 +687,6 @@ class DualScale3DCNN:
             self.torch_optimizer.step()
             return float(loss_t.item())
 
-        # Differentiable NumPy Dual-Stream 3D CNN update
         self._step += 1
         vec, _, _ = self._extract_dual_stream_representation(batch)
         x = (vec - self.feat_mean) / self.feat_std
@@ -714,18 +710,20 @@ class DualScale3DCNN:
 
         self.w_skip = self._adam_update("w_skip", self.w_skip, dw_skip, lr)
         self.w2 = self._adam_update("w2", self.w2, dw2, lr)
-        self.b2 = float(self._adam_update("b2", np.array([self.b2], dtype=np.float32), db2, lr)[0])
+        self.b2 = float(
+            self._adam_update("b2", np.array([self.b2], dtype=np.float32), db2, lr)[0]
+        )
         self.w1 = self._adam_update("w1", self.w1, dw1, lr)
         self.b1 = self._adam_update("b1", self.b1, db1, lr)
         return loss
 
     def predict_proba(self, batch: dict[str, np.ndarray]) -> np.ndarray:
-        """Predict probability P(missed | CT) for each nodule in `batch`."""
         if self.backend == "torch":
             self.torch_model.eval()
             with torch.no_grad():
-                local_t = torch.from_numpy(batch["local_crop"])
-                context_t = torch.from_numpy(batch["context_crop"])
+                local_2ch, context_2ch = self._build_two_channel_inputs(batch)
+                local_t = torch.from_numpy(local_2ch)
+                context_t = torch.from_numpy(context_2ch)
                 coords_t = torch.from_numpy(batch["rel_coords"])
                 logits_t = self.torch_model(local_t, context_t, coords_t)
                 return torch.sigmoid(logits_t).cpu().numpy().astype(np.float32)
@@ -737,31 +735,50 @@ class DualScale3DCNN:
         return _sigmoid(logits).astype(np.float32)
 
     def compute_3d_cam(
-        self, local_crop: np.ndarray, context_crop: np.ndarray, rel_coords: np.ndarray
+        self,
+        local_crop: np.ndarray,
+        context_crop: np.ndarray,
+        rel_coords: np.ndarray,
+        local_mask: np.ndarray | None = None,
+        context_mask: np.ndarray | None = None,
     ) -> np.ndarray:
         """Compute a 32x32x32 3D Class Activation / Saliency Map for a single nodule."""
         from src.preprocessing import resize_3d_trilinear
 
-        if local_crop.ndim == 3:
-            local_b = local_crop[np.newaxis, np.newaxis, ...]
-        elif local_crop.ndim == 4:
-            local_b = local_crop[np.newaxis, ...]
-        else:
-            local_b = local_crop
+        def _ensure_5d(arr: np.ndarray) -> np.ndarray:
+            if arr.ndim == 3:
+                return arr[np.newaxis, np.newaxis, ...]
+            if arr.ndim == 4:
+                return arr[np.newaxis, ...]
+            return arr
 
-        if context_crop.ndim == 3:
-            context_b = context_crop[np.newaxis, np.newaxis, ...]
-        elif context_crop.ndim == 4:
-            context_b = context_crop[np.newaxis, ...]
-        else:
-            context_b = context_crop
-
+        local_b = _ensure_5d(local_crop)
+        context_b = _ensure_5d(context_crop)
+        lmask_b = (
+            _ensure_5d(local_mask)
+            if local_mask is not None
+            else (local_b >= 0.20).astype(np.float32)
+        )
+        cmask_b = (
+            _ensure_5d(context_mask)
+            if context_mask is not None
+            else (context_b >= 0.15).astype(np.float32)
+        )
         coords_b = np.asarray(rel_coords, dtype=np.float32).reshape(1, 3)
+
+        batch = {
+            "local_crop": local_b.astype(np.float32),
+            "context_crop": context_b.astype(np.float32),
+            "local_mask": lmask_b.astype(np.float32),
+            "context_mask": cmask_b.astype(np.float32),
+            "rel_coords": coords_b.astype(np.float32),
+        }
 
         if self.backend == "torch":
             self.torch_model.eval()
-            local_t = torch.from_numpy(local_b.copy()).requires_grad_(True)
-            context_t = torch.from_numpy(context_b.copy()).requires_grad_(True)
+            local_2ch, context_2ch = self._build_two_channel_inputs(batch)
+            local_t = torch.from_numpy(local_2ch).requires_grad_(True)
+            context_t = torch.from_numpy(context_2ch).requires_grad_(True)
             coords_t = torch.from_numpy(coords_b)
             logit = self.torch_model(local_t, context_t, coords_t)[0]
             self.torch_model.zero_grad()
@@ -776,27 +793,18 @@ class DualScale3DCNN:
                     cam_3d = (cam_3d - c_min) / (c_max - c_min)
                 return cam_3d.astype(np.float32)
 
-        # NumPy 3D Grad-CAM: weight the 8 3D convolutional feature maps (8x8x8) by their
-        # effective pathway weights in the Dual-Scale 3D CNN head
-        batch = {
-            "local_crop": local_b.astype(np.float32),
-            "context_crop": context_b.astype(np.float32),
-            "rel_coords": coords_b.astype(np.float32),
-        }
         vec, local_fmaps, _ = self._extract_dual_stream_representation(batch)
         x = (vec - self.feat_mean) / self.feat_std
         z1 = (x @ self.w1 + self.b1)[0]
         active = (z1 > 0.0).astype(np.float32)
         eff_input_grad = (self.w_skip + self.w1 @ (active * self.w2)) / self.feat_std
 
-        # First 24 dimensions correspond to the 8 local 3D conv filters (core_avg, global_avg, global_max)
         filter_weights = (
             eff_input_grad[0:8] + eff_input_grad[8:16] + eff_input_grad[16:24]
-        )  # (8,)
+        )
         cam_8x8x8 = np.tensordot(filter_weights, local_fmaps[0], axes=([0], [0]))
         cam_8x8x8 = np.maximum(0.0, cam_8x8x8)
 
-        # Upsample 8x8x8 CAM to 32x32x32 and combine with local intensity gradient
         cam_32 = resize_3d_trilinear(cam_8x8x8, local_b.shape[2:])
         gz, gy, gx = np.gradient(local_b[0, 0])
         grad_energy = np.sqrt(gz**2 + gy**2 + gx**2)

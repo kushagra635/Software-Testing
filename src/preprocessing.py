@@ -1,26 +1,29 @@
-"""CT image preprocessing for distinguishing missed vs. detected lung nodules.
+"""CT image and 3D segmentation mask preprocessing for missed vs. detected lung nodules.
 
 Implements:
 1. NIfTI / DICOM / NumPy 3D CT volume loading
-2. Isotropic voxel resampling (e.g., 1.0 x 1.0 x 1.0 mm^3)
-3. Hounsfield Unit (HU) lung windowing [-1000, +400 HU] and normalization
-4. Multi-scale 3D patch extraction (tight local nodule crop + wider anatomical context crop)
-5. 2.5D orthogonal slice & Maximum Intensity Projection (MIP) extraction
-6. 3D data augmentations (flips, 90-degree rotations, translation jitter, Gaussian noise)
+2. Online 3D lung/nodule segmentation mask downloading and loading (`download_mask_file`, `load_mask_volume`)
+3. Isotropic voxel resampling (trilinear for CT HU volumes, nearest-neighbor for binary/label masks)
+4. Hounsfield Unit (HU) lung windowing [-1000, +400 HU] and intensity normalization
+5. Multi-scale 3D patch extraction (local nodule crop + wider anatomical context crop + aligned 3D masks)
+6. 2.5D orthogonal slice & Maximum Intensity Projection (MIP) extraction
+7. 3D spatial augmentations (flips, 90-degree rotations, translation jitter, Gaussian noise)
 """
 
 from __future__ import annotations
 
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 import numpy as np
 
 
 @dataclass(frozen=True)
 class PreprocessConfig:
-    """Configuration for CT volume preparation and multi-scale patch extraction."""
+    """Configuration for CT volume and mask preparation and multi-scale patch extraction."""
 
     target_spacing_zyx: tuple[float, float, float] = (1.0, 1.0, 1.0)
     hu_min: float = -1000.0
@@ -31,16 +34,41 @@ class PreprocessConfig:
     context_output_shape: tuple[int, int, int] = (32, 32, 32)
     mip_slab_voxels: int = 8
     max_jitter_voxels: int = 3
+    mask_cache_dir: str = "data/masks"
 
 
 @dataclass
 class NoduleSampleCrops:
-    """Prepared multi-scale representations for a single candidate lung nodule."""
+    """Prepared multi-scale CT crops, aligned 3D masks, and 2.5D views for a candidate nodule."""
 
     local_crop: np.ndarray  # shape: (D, H, W), e.g. (32, 32, 32), float32 in [0, 1]
     context_crop: np.ndarray  # shape: (D, H, W), e.g. (32, 32, 32), float32 in [0, 1]
+    local_mask: np.ndarray  # shape: (D, H, W), binary/label mask in {0.0, 1.0}
+    context_mask: np.ndarray  # shape: (D, H, W), binary/label mask in {0.0, 1.0}
     views_25d: np.ndarray  # shape: (6, H, W) -> [axial, coronal, sagittal, mip_ax, mip_cor, mip_sag]
     rel_coords_zyx: np.ndarray  # shape: (3,), normalized relative position in [0, 1]^3
+
+
+def download_mask_file(
+    url: str,
+    dest_path: str | Path,
+    timeout: int = 60,
+    overwrite: bool = False,
+) -> Path:
+    """Download a 3D lung or nodule segmentation mask from an online URL."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Mask URL must use http or https scheme, got: {url}")
+
+    target = Path(dest_path)
+    if target.exists() and not overwrite:
+        return target
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "MissedLungNoduleBaseline/0.1"})
+    with urllib.request.urlopen(req, timeout=timeout) as response, target.open("wb") as out_file:
+        out_file.write(response.read())
+    return target
 
 
 def load_ct_volume(
@@ -55,19 +83,20 @@ def load_ct_volume(
     """
     file_path = Path(path)
     if not file_path.exists():
-        raise FileNotFoundError(f"CT volume path does not exist: {file_path}")
+        raise FileNotFoundError(f"Volume path does not exist: {file_path}")
 
     suffixes = "".join(file_path.suffixes).lower()
 
     if suffixes == ".npy":
         vol = np.load(file_path).astype(np.float32)
         if vol.ndim != 3:
-            raise ValueError(f"Expected 3D CT volume in {file_path}, got shape {vol.shape}")
+            raise ValueError(f"Expected 3D volume in {file_path}, got shape {vol.shape}")
         return vol, (1.0, 1.0, 1.0), (0.0, 0.0, 0.0)
 
     if suffixes == ".npz":
         data = np.load(file_path)
-        vol = data["volume"].astype(np.float32)
+        key = "volume" if "volume" in data else ("mask" if "mask" in data else list(data.keys())[0])
+        vol = data[key].astype(np.float32)
         spacing = (
             tuple(float(x) for x in data["spacing_zyx"])
             if "spacing_zyx" in data
@@ -80,7 +109,6 @@ def load_ct_volume(
         )
         return vol, (spacing[0], spacing[1], spacing[2]), (origin[0], origin[1], origin[2])
 
-    # Prefer SimpleITK for DICOM directories or NIfTI volumes when available
     try:
         import SimpleITK as sitk
 
@@ -104,7 +132,6 @@ def load_ct_volume(
     except ImportError:
         pass
 
-    # Fallback to NiBabel for .nii / .nii.gz
     if suffixes.endswith(".nii") or suffixes.endswith(".nii.gz"):
         import nibabel as nib
 
@@ -117,7 +144,25 @@ def load_ct_volume(
         origin_zyx = (float(affine[2, 3]), float(affine[1, 3]), float(affine[0, 3]))
         return vol_zyx, spacing_zyx, origin_zyx
 
-    raise ValueError(f"Unsupported CT file format for {file_path}")
+    raise ValueError(f"Unsupported file format for {file_path}")
+
+
+def load_mask_volume(
+    path_or_url: str | Path,
+    cache_dir: str | Path = "data/masks",
+) -> tuple[np.ndarray, tuple[float, float, float]]:
+    """Load a 3D lung/nodule segmentation mask from a local file or online URL."""
+    raw_str = str(path_or_url)
+    if raw_str.startswith(("http://", "https://")):
+        parsed = urlparse(raw_str)
+        filename = Path(parsed.path).name or "downloaded_mask.nii.gz"
+        local_path = download_mask_file(raw_str, Path(cache_dir) / filename)
+    else:
+        local_path = Path(path_or_url)
+
+    mask_vol, spacing_zyx, _ = load_ct_volume(local_path)
+    binary_mask = (mask_vol > 0.5).astype(np.float32)
+    return binary_mask, spacing_zyx
 
 
 def resize_3d_trilinear(volume: np.ndarray, output_shape: tuple[int, int, int]) -> np.ndarray:
@@ -141,9 +186,22 @@ def resize_3d_trilinear(volume: np.ndarray, output_shape: tuple[int, int, int]) 
         return (1.0 - weight) * arr[idx0] + weight * arr[idx1]
 
     out = _interp_axis0(volume.astype(np.float32, copy=False), out_z)
-    out = np. moveaxis(_interp_axis0(np.moveaxis(out, 1, 0), out_y), 0, 1)
+    out = np.moveaxis(_interp_axis0(np.moveaxis(out, 1, 0), out_y), 0, 1)
     out = np.moveaxis(_interp_axis0(np.moveaxis(out, 2, 0), out_x), 0, 2)
     return out.astype(np.float32, copy=False)
+
+
+def resize_3d_nearest(mask: np.ndarray, output_shape: tuple[int, int, int]) -> np.ndarray:
+    """Resize a 3D segmentation mask (Z, Y, X) using nearest-neighbor interpolation."""
+    in_z, in_y, in_x = mask.shape
+    out_z, out_y, out_x = output_shape
+    if (in_z, in_y, in_x) == (out_z, out_y, out_x):
+        return (mask > 0.5).astype(np.float32)
+
+    iz = np.clip(np.round(np.linspace(0, in_z - 1, out_z)).astype(np.int64), 0, in_z - 1)
+    iy = np.clip(np.round(np.linspace(0, in_y - 1, out_y)).astype(np.int64), 0, in_y - 1)
+    ix = np.clip(np.round(np.linspace(0, in_x - 1, out_x)).astype(np.int64), 0, in_x - 1)
+    return (mask[np.ix_(iz, iy, ix)] > 0.5).astype(np.float32)
 
 
 def resample_volume_isotropic(
@@ -159,10 +217,29 @@ def resample_volume_isotropic(
         target_spacing_zyx, dtype=np.float64
     )
     new_shape = tuple(
-        max(1, int( round(dim * scale)))
+        max(1, int(round(dim * scale)))
         for dim, scale in zip(volume_zyx.shape, scale_factors)
     )
     return resize_3d_trilinear(volume_zyx, new_shape)
+
+
+def resample_mask_isotropic(
+    mask_zyx: np.ndarray,
+    current_spacing_zyx: tuple[float, float, float],
+    target_spacing_zyx: tuple[float, float, float] = (1.0, 1.0, 1.0),
+) -> np.ndarray:
+    """Resample a 3D segmentation mask to uniform isotropic spacing via nearest-neighbor."""
+    if np.allclose(current_spacing_zyx, target_spacing_zyx, atol=1e-3):
+        return (mask_zyx > 0.5).astype(np.float32)
+
+    scale_factors = np.array(current_spacing_zyx, dtype=np.float64) / np.array(
+        target_spacing_zyx, dtype=np.float64
+    )
+    new_shape = tuple(
+        max(1, int(round(dim * scale)))
+        for dim, scale in zip(mask_zyx.shape, scale_factors)
+    )
+    return resize_3d_nearest(mask_zyx, new_shape)
 
 
 def window_and_normalize_hu(
@@ -223,16 +300,7 @@ def extract_3d_patch(
 
 
 def extract_25d_views(local_crop: np.ndarray, mip_slab_voxels: int = 8) -> np.ndarray:
-    """Extract 6-channel 2.5D representation: orthogonal central slices + slab MIPs.
-
-    Channels:
-        0: Central axial slice (Z-mid)
-        1: Central coronal slice (Y-mid)
-        2: Central sagittal slice (X-mid)
-        3: Axial Maximum Intensity Projection (MIP) across central slab
-        4: Coronal MIP across central slab
-        5: Sagittal MIP across central slab
-    """
+    """Extract 6-channel 2.5D representation: orthogonal central slices + slab MIPs."""
     dz, dy, dx = local_crop.shape
     if not (dz == dy == dx):
         target = max(dz, dy, dx)
@@ -260,20 +328,24 @@ def extract_25d_views(local_crop: np.ndarray, mip_slab_voxels: int = 8) -> np.nd
     ).astype(np.float32)
 
 
+def _derive_default_nodule_mask(local_crop: np.ndarray) -> np.ndarray:
+    """Fallback spherical-prior + HU threshold mask when no external mask file is provided."""
+    dz, dy, dx = local_crop.shape
+    cz, cy, cx = dz / 2.0, dy / 2.0, dx / 2.0
+    zz, yy, xx = np.ogrid[:dz, :dy, :dx]
+    dist = np.sqrt((zz - cz) ** 2 + (yy - cy) ** 2 + (xx - cx) ** 2)
+    return ((local_crop >= 0.20) & (dist <= 8.0)).astype(np.float32)
+
+
 def extract_multiscale_nodule_crops(
     volume_zyx: np.ndarray,
     spacing_zyx: tuple[float, float, float],
     center_zyx: tuple[float, float, float] | np.ndarray,
+    mask_zyx: np.ndarray | None = None,
     config: PreprocessConfig | None = None,
     center_offset_zyx: tuple[int, int, int] = (0, 0, 0),
 ) -> NoduleSampleCrops:
-    """Prepare isotropic, lung-windowed multi-scale 3D crops and 2.5D views around a nodule.
-
-    To avoid resampling an entire 512x512x400 CT volume when extracting a single nodule,
-    this function crops a physical bounding box around the nodule first, resamples that
-    subvolume to isotropic spacing, applies lung HU windowing, and extracts the local
-    and contextual patches.
-    """
+    """Prepare isotropic, lung-windowed multi-scale 3D crops, aligned 3D masks, and 2.5D views."""
     cfg = config or PreprocessConfig()
     vz, vy, vx = volume_zyx.shape
     cz, cy, cx = [float(c) for c in center_zyx]
@@ -287,7 +359,6 @@ def extract_multiscale_nodule_crops(
         dtype=np.float32,
     )
 
-    # Physical size needed in mm for the wider context crop + jitter margin
     margin_mm = np.array(cfg.context_extract_shape, dtype=np.float64) * np.array(
         cfg.target_spacing_zyx, dtype=np.float64
     ) + 12.0
@@ -302,7 +373,6 @@ def extract_multiscale_nodule_crops(
         patch_shape=raw_box_voxels,
         pad_value=cfg.hu_min,
     )
-
     iso_subvol = resample_volume_isotropic(
         raw_subvol,
         current_spacing_zyx=spacing_zyx,
@@ -334,11 +404,43 @@ def extract_multiscale_nodule_crops(
         pad_value=0.0,
     )
     context_crop = resize_3d_trilinear(context_raw, cfg.context_output_shape)
+
+    if mask_zyx is not None:
+        raw_mask_subvol = extract_3d_patch(
+            mask_zyx,
+            center_zyx=(cz, cy, cx),
+            patch_shape=raw_box_voxels,
+            pad_value=0.0,
+        )
+        iso_mask_subvol = resample_mask_isotropic(
+            raw_mask_subvol,
+            current_spacing_zyx=spacing_zyx,
+            target_spacing_zyx=cfg.target_spacing_zyx,
+        )
+        local_mask = extract_3d_patch(
+            iso_mask_subvol,
+            center_zyx=iso_center,
+            patch_shape=cfg.local_shape,
+            pad_value=0.0,
+        )
+        context_mask_raw = extract_3d_patch(
+            iso_mask_subvol,
+            center_zyx=iso_center,
+            patch_shape=cfg.context_extract_shape,
+            pad_value=0.0,
+        )
+        context_mask = resize_3d_nearest(context_mask_raw, cfg.context_output_shape)
+    else:
+        local_mask = _derive_default_nodule_mask(local_crop)
+        context_mask = (context_crop >= 0.15).astype(np.float32)
+
     views_25d = extract_25d_views(local_crop, mip_slab_voxels=cfg.mip_slab_voxels)
 
     return NoduleSampleCrops(
         local_crop=local_crop,
         context_crop=context_crop,
+        local_mask=local_mask,
+        context_mask=context_mask,
         views_25d=views_25d,
         rel_coords_zyx=rel_coords,
     )
@@ -350,29 +452,28 @@ def augment_3d_crops(
     noise_std: float = 0.015,
     mip_slab_voxels: int = 8,
 ) -> NoduleSampleCrops:
-    """Apply 3D spatial flips, 90-degree axial rotations, and mild Gaussian noise.
-
-    Intensity scaling is intentionally avoided because Hounsfield Unit values have
-    direct physical meaning (air vs. ground-glass vs. solid soft-tissue density).
-    """
+    """Apply synchronized 3D spatial flips and rotations to CT crops and masks."""
     local = sample.local_crop.copy()
     context = sample.context_crop.copy()
+    l_mask = sample.local_mask.copy()
+    c_mask = sample.context_mask.copy()
     coords = sample.rel_coords_zyx.copy()
 
-    # Random 3D axis flips
     for axis in (0, 1, 2):
         if rng.random() < 0.5:
             local = np.flip(local, axis=axis)
             context = np.flip(context, axis=axis)
+            l_mask = np.flip(l_mask, axis=axis)
+            c_mask = np.flip(c_mask, axis=axis)
             coords[axis] = 1.0 - coords[axis]
 
-    # Random 90-degree rotations in the axial (Y, X) plane
     k_rot = int(rng.integers(0, 4))
     if k_rot > 0:
         local = np.rot90(local, k=k_rot, axes=(1, 2))
         context = np.rot90(context, k=k_rot, axes=(1, 2))
+        l_mask = np.rot90(l_mask, k=k_rot, axes=(1, 2))
+        c_mask = np.rot90(c_mask, k=k_rot, axes=(1, 2))
 
-    # Mild Gaussian detector noise
     if noise_std > 0:
         local = np.clip(
             local + rng.normal(0.0, noise_std, size=local.shape).astype(np.float32),
@@ -387,11 +488,15 @@ def augment_3d_crops(
 
     local = np.ascontiguousarray(local, dtype=np.float32)
     context = np.ascontiguousarray(context, dtype=np.float32)
+    l_mask = np.ascontiguousarray(l_mask, dtype=np.float32)
+    c_mask = np.ascontiguousarray(c_mask, dtype=np.float32)
     views_25d = extract_25d_views(local, mip_slab_voxels=mip_slab_voxels)
 
     return NoduleSampleCrops(
         local_crop=local,
         context_crop=context,
+        local_mask=l_mask,
+        context_mask=c_mask,
         views_25d=views_25d,
         rel_coords_zyx=coords,
     )
