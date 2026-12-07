@@ -1,114 +1,124 @@
-"""Unit tests verifying Python module contracts for CT preprocessing, masks, models, and metrics."""
+"""Code-contract tests only; these tests do not load CT data or fit a model."""
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import numpy as np
+import pytest
 
-from src.dataset import (
-    NoduleManifestRecord,
-    load_manifest_csv,
-    patient_stratified_split,
-    save_manifest_csv,
-)
-from src.explainability import compute_3d_saliency_map
-from src.models import (
-    RADIOMICS_FEATURE_NAMES,
-    DualScale3DCNN,
-    MultiView25DBaseline,
-    RadiomicsBaselineModel,
-    extract_3d_radiomics_features,
-)
-from src.preprocessing import (
-    PreprocessConfig,
-    extract_multiscale_nodule_crops,
-    resample_mask_isotropic,
-    resample_volume_isotropic,
-    window_and_normalize_hu,
-)
+from src.dataset import validate_baseline_cohort
+from src.evaluate import binary_metrics
+from src.models import CorrelationFilter, FMCIB_FEATURE_COLUMNS, build_model_inputs
+from src.preprocessing import world_center_lps_from_mask
 
 
-def test_preprocessing_and_mask_resampling() -> None:
-    vol = np.zeros((16, 32, 32), dtype=np.float32) - 850.0
-    mask = np.zeros((16, 32, 32), dtype=np.float32)
-    mask[6:10, 14:18, 14:18] = 1.0
-
-    iso_vol = resample_volume_isotropic(vol, (2.0, 1.0, 1.0), (1.0, 1.0, 1.0))
-    iso_mask = resample_mask_isotropic(mask, (2.0, 1.0, 1.0), (1.0, 1.0, 1.0))
-    assert iso_vol.shape == (32, 32, 32)
-    assert iso_mask.shape == (32, 32, 32)
-    assert set(np.unique(iso_mask)).issubset({0.0, 1.0})
-
-    norm = window_and_normalize_hu(iso_vol)
-    assert 0.0 <= float(np.min(norm)) <= float(np.max(norm)) <= 1.0
-
-    crops = extract_multiscale_nodule_crops(
-        vol,
-        spacing_zyx=(2.0, 1.0, 1.0),
-        center_zyx=(8.0, 16.0, 16.0),
-        mask_zyx=mask,
-        config=PreprocessConfig(),
+def _small_metadata():
+    pd = pytest.importorskip("pandas")
+    return pd.DataFrame(
+        {
+            "nodule_id": ["N1", "N2", "N3", "N4"],
+            "participant_id": ["P1", "P2", "P3", "P4"],
+            "group": [
+                "missed_baseline",
+                "missed_baseline",
+                "reported_baseline",
+                "reported_baseline",
+            ],
+            "mask_decision": ["accept", "edit", "accept", "edit"],
+            "mask_file": ["N1.nii.gz", "N2.nii.gz", "N3.nii.gz", "N4.nii.gz"],
+            "roi_equivalent_diameter_mm": [5.0, 6.0, 7.0, 8.0],
+        }
     )
-    assert crops.local_crop.shape == (32, 32, 32)
-    assert crops.local_mask.shape == (32, 32, 32)
-    assert crops.context_crop.shape == (32, 32, 32)
-    assert crops.context_mask.shape == (32, 32, 32)
-    assert crops.views_25d.shape == (6, 32, 32)
 
 
-def test_manifest_and_patient_split(tmp_path: Path) -> None:
-    records = [
-        NoduleManifestRecord(
-            nodule_id=f"N_{i}",
-            patient_id=f"P_{i // 2}",
-            label=i % 2,
-            center_zyx=(16.0, 16.0, 16.0),
-            volume_path="scan.nii.gz",
-            mask_url="https://example.org/masks/mask_01.nii.gz",
+def test_mask_center_uses_nifti_ras_to_fmcib_lps_and_ct_grid() -> None:
+    mask = np.zeros((5, 5, 5), dtype=np.uint8)
+    mask[1, 1, 1] = 1
+    mask[3, 3, 3] = 1
+    affine = np.array(
+        [[2.0, 0.0, 0.0, 10.0], [0.0, 3.0, 0.0, 20.0], [0.0, 0.0, 4.0, 30.0], [0, 0, 0, 1]],
+        dtype=np.float64,
+    )
+
+    center = world_center_lps_from_mask(mask, affine, affine, (5, 5, 5))
+
+    assert center == pytest.approx((-14.0, -26.0, 38.0))
+
+
+def test_mask_center_outside_paired_ct_is_rejected() -> None:
+    mask = np.zeros((4, 4, 4), dtype=np.uint8)
+    mask[3, 3, 3] = 1
+    mask_affine = np.eye(4)
+    ct_affine = np.eye(4)
+    ct_affine[0, 3] = 10.0
+
+    with pytest.raises(ValueError, match="outside"):
+        world_center_lps_from_mask(mask, mask_affine, ct_affine, (4, 4, 4))
+
+
+def test_baseline_cohort_validation_keeps_two_labels_distinct() -> None:
+    validated = validate_baseline_cohort(_small_metadata(), strict_counts=False)
+    assert len(validated) == 4
+    with pytest.raises(ValueError, match="do not combine"):
+        validate_baseline_cohort(
+            _small_metadata().assign(group=["pseudo_new", "pseudo_new", "truly_new", "truly_new"]),
+            strict_counts=False,
         )
-        for i in range(12)
-    ]
-    csv_file = tmp_path / "manifest.csv"
-    save_manifest_csv(records, csv_file)
-    loaded = load_manifest_csv(csv_file)
-    assert len(loaded) == 12
-    assert loaded[0].mask_url == "https://example.org/masks/mask_01.nii.gz"
-
-    tr, va, te = patient_stratified_split(loaded, seed=42)
-    assert {r.patient_id for r in tr}.isdisjoint({r.patient_id for r in va})
-    assert {r.patient_id for r in tr}.isdisjoint({r.patient_id for r in te})
 
 
-def test_model_forward_contracts() -> None:
-    batch = {
-        "local_crop": np.zeros((4, 1, 32, 32, 32), dtype=np.float32),
-        "context_crop": np.zeros((4, 1, 32, 32, 32), dtype=np.float32),
-        "local_mask": np.ones((4, 1, 32, 32, 32), dtype=np.float32),
-        "context_mask": np.ones((4, 1, 32, 32, 32), dtype=np.float32),
-        "views_25d": np.zeros((4, 6, 32, 32), dtype=np.float32),
-        "rel_coords": np.full((4, 3), 0.5, dtype=np.float32),
-        "labels": np.array([1.0, 0.0, 1.0, 0.0], dtype=np.float32),
+def test_model_input_sets_exclude_ids_labels_and_scan_paths() -> None:
+    pytest.importorskip("pandas")
+    frame = _small_metadata()
+    for column in ("ct_path", "mask_file", "review_notes", "group", "participant_id"):
+        frame[column] = "metadata"
+    frame["roi_equivalent_diameter_mm"] = [5.0, 6.0, 7.0, 8.0]
+    for index in range(181):
+        frame[f"bl_feature_{index}"] = float(index)
+    for column in FMCIB_FEATURE_COLUMNS:
+        frame[column] = 0.0
+
+    inputs = build_model_inputs(frame)
+
+    assert set(inputs) == {
+        "Size (L2)",
+        "Radiomics (L1)",
+        "Size + radiomics (L1)",
+        "FMCIB image (L2)",
+        "FMCIB image + size (L2)",
     }
+    for features, *_ in inputs.values():
+        assert not {"group", "participant_id", "nodule_id", "ct_path", "mask_file"}.intersection(
+            features.columns
+        )
 
-    feats = extract_3d_radiomics_features(
-        batch["local_crop"][0],
-        batch["context_crop"][0],
-        batch["rel_coords"][0],
-        local_mask=batch["local_mask"][0],
+
+def test_radiomics_correlation_filter_preserves_size_baseline() -> None:
+    values = np.array(
+        [
+            [1.0, 2.0, 4.0],
+            [2.0, 4.0, 1.0],
+            [3.0, 6.0, 3.0],
+            [4.0, 8.0, 0.0],
+        ]
     )
-    assert feats.shape == (len(RADIOMICS_FEATURE_NAMES),)
+    selector = CorrelationFilter(
+        ("log_size", "duplicate_texture", "other_texture"),
+        protected=("log_size",),
+    ).fit(values)
 
-    rad = RadiomicsBaselineModel()
-    assert rad.predict_proba(batch).shape == (4,)
+    assert selector.get_feature_names_out().tolist() == ["log_size", "other_texture"]
+    assert selector.transform(values).shape == (4, 2)
 
-    mv = MultiView25DBaseline()
-    assert mv.predict_proba(batch).shape == (4,)
 
-    cnn = DualScale3DCNN(backend="numpy")
-    assert cnn.predict_proba(batch).shape == (4,)
+def test_binary_metrics_at_fixed_threshold() -> None:
+    metrics = binary_metrics(
+        np.array([1, 1, 0, 0]),
+        np.array([0.8, 0.2, 0.6, 0.1]),
+        threshold=0.5,
+    )
 
-    vol = np.zeros((32, 32, 32), dtype=np.float32)
-    crops = extract_multiscale_nodule_crops(vol, (1.0, 1.0, 1.0), (16.0, 16.0, 16.0))
-    cam_3d, _ = compute_3d_saliency_map(cnn, crops)
-    assert cam_3d.shape == (32, 32, 32)
+    assert metrics["auroc"] == pytest.approx(0.75)
+    assert metrics["average_precision"] == pytest.approx(5.0 / 6.0)
+    assert metrics["sensitivity"] == pytest.approx(0.5)
+    assert metrics["specificity"] == pytest.approx(0.5)
+    assert metrics["tp"] == 1
+    assert metrics["fp"] == 1

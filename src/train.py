@@ -1,4 +1,9 @@
-"""Training, validation, evaluation, and case-analysis entry point for CT nodule datasets."""
+"""Run the nested participant-grouped FMCIB baseline experiment when authorized data are ready.
+
+Importing this module performs no image loading, model fitting, or data exploration.
+The CLI requires the 72-row reviewed-baseline cohort and its separately extracted
+FMCIB embeddings; no synthetic-data fallback is provided.
+"""
 
 from __future__ import annotations
 
@@ -7,322 +12,145 @@ import json
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
-from src.dataset import (
-    MissedNoduleDataset,
-    NoduleManifestRecord,
-    load_manifest_csv,
-    patient_stratified_split,
+from src.dataset import load_baseline_cohort, merge_fmcib_embeddings
+from src.evaluate import (
+    DEFAULT_BOOTSTRAPS,
+    DEFAULT_C_VALUES,
+    DEFAULT_INNER_FOLDS,
+    DEFAULT_OUTER_FOLDS,
+    DEFAULT_REPEATS,
+    DEFAULT_SEED,
+    DEFAULT_THRESHOLD,
+    run_nested_grouped_cv,
 )
-from src.evaluate import compute_auroc, evaluate_predictions, find_optimal_threshold
-from src.explainability import analyze_predictions_and_cases, save_separation_svg
-from src.models import DualScale3DCNN, MultiView25DBaseline, RadiomicsBaselineModel
-from src.preprocessing import PreprocessConfig
+from src.explainability import save_separation_svg, summarize_error_cases
 
 
-def _collect_dataset_predictions(
-    model: DualScale3DCNN | RadiomicsBaselineModel | MultiView25DBaseline,
-    dataset: MissedNoduleDataset,
-    batch_size: int = 32,
-) -> tuple[np.ndarray, np.ndarray, list[NoduleManifestRecord]]:
-    all_probs: list[np.ndarray] = []
-    all_labels: list[np.ndarray] = []
-    all_records: list[NoduleManifestRecord] = []
-
-    for batch in dataset.iter_batches(batch_size=batch_size, shuffle=False, balanced_sampling=False):
-        probs = model.predict_proba(batch)
-        all_probs.append(probs)
-        all_labels.append(batch["labels"])
-        all_records.extend(batch["records"])
-
-    return (
-        np.concatenate(all_labels, axis=0),
-        np.concatenate(all_probs, axis=0),
-        all_records,
-    )
-
-
-def train_radiomics_baseline(
-    train_ds: MissedNoduleDataset,
-    val_ds: MissedNoduleDataset,
-    epochs: int = 40,
-    lr: float = 0.03,
-    seed: int = 42,
-) -> RadiomicsBaselineModel:
-    """Train the interpretable 3D Radiomics + Mask-Guided baseline classifier."""
-    model = RadiomicsBaselineModel(seed=seed)
-    train_batches = list(train_ds.iter_batches(batch_size=len(train_ds), shuffle=False))
-    feats = model.extract_batch_features(train_batches[0])
-    labels = train_batches[0]["labels"]
-    model.fit_normalizer(feats)
-
-    best_val_auroc = -1.0
-    best_state = (
-        model.w_linear.copy(),
-        model.w1.copy(),
-        model.b1.copy(),
-        model.w2.copy(),
-        model.b_out,
-    )
-
-    for _ in range(epochs):
-        model.train_step(feats, labels, lr=lr)
-        val_y, val_p, _ = _collect_dataset_predictions(model, val_ds)
-        val_auroc = compute_auroc(val_y, val_p)
-        if val_auroc >= best_val_auroc:
-            best_val_auroc = val_auroc
-            best_state = (
-                model.w_linear.copy(),
-                model.w1.copy(),
-                model.b1.copy(),
-                model.w2.copy(),
-                model.b_out,
-            )
-
-    model.w_linear, model.w1, model.b1, model.w2, model.b_out = best_state
-    return model
-
-
-def train_25d_baseline(
-    train_ds: MissedNoduleDataset,
-    val_ds: MissedNoduleDataset,
-    epochs: int = 40,
-    lr: float = 0.025,
-    seed: int = 42,
-) -> MultiView25DBaseline:
-    """Train the 2.5D Multi-View (orthogonal slices + MIPs) baseline classifier."""
-    model = MultiView25DBaseline(seed=seed)
-    train_batches = list(train_ds.iter_batches(batch_size=len(train_ds), shuffle=False))
-    desc = model.extract_25d_descriptors(
-        train_batches[0]["views_25d"], train_batches[0]["rel_coords"]
-    )
-    labels = train_batches[0]["labels"]
-    model.fit_normalizer(desc)
-
-    best_val_auroc = -1.0
-    best_state = (model.w1.copy(), model.b1.copy(), model.w2.copy(), model.b2)
-
-    for _ in range(epochs):
-        model.train_step(desc, labels, lr=lr)
-        val_y, val_p, _ = _collect_dataset_predictions(model, val_ds)
-        val_auroc = compute_auroc(val_y, val_p)
-        if val_auroc >= best_val_auroc:
-            best_val_auroc = val_auroc
-            best_state = (model.w1.copy(), model.b1.copy(), model.w2.copy(), model.b2)
-
-    model.w1, model.b1, model.w2, model.b2 = best_state
-    return model
-
-
-def train_dual_scale_3d_cnn(
-    train_ds: MissedNoduleDataset,
-    val_ds: MissedNoduleDataset,
-    epochs: int = 25,
-    batch_size: int = 16,
-    lr: float = 0.008,
-    backend: str = "auto",
-    checkpoint_path: str | Path | None = None,
-    seed: int = 42,
-) -> tuple[DualScale3DCNN, list[dict[str, float]]]:
-    """Train the primary Dual-Scale 3D CNN with balanced mini-batches and validation early stopping."""
-    model = DualScale3DCNN(backend=backend, seed=seed)  # type: ignore[arg-type]
-
-    was_aug = train_ds.augment
-    train_ds.augment = False
-    init_batches = list(train_ds.iter_batches(batch_size=batch_size, shuffle=False))
-    model.fit_normalizer(init_batches)
-    train_ds.augment = was_aug
-
-    history: list[dict[str, float]] = []
-    best_val_auroc = -1.0
-    tmp_ckpt = Path(checkpoint_path) if checkpoint_path else None
-
-    best_numpy_state = (
-        model.w_skip.copy(),
-        model.w1.copy(),
-        model.b1.copy(),
-        model.w2.copy(),
-        model.b2,
-    )
-
-    for epoch in range(1, epochs + 1):
-        batch_losses: list[float] = []
-        curr_lr = lr * (0.5 * (1.0 + float(np.cos(np.pi * (epoch - 1) / max(epochs, 1)))))
-        curr_lr = max(curr_lr, lr * 0.15)
-
-        for batch in train_ds.iter_batches(
-            batch_size=batch_size, shuffle=True, balanced_sampling=True
-        ):
-            loss = model.train_step(batch, lr=curr_lr)
-            batch_losses.append(loss)
-
-        val_y, val_p, _ = _collect_dataset_predictions(model, val_ds, batch_size=batch_size)
-        val_auroc = compute_auroc(val_y, val_p)
-        mean_loss = float(np.mean(batch_losses)) if batch_losses else 0.0
-
-        history.append(
-            {
-                "epoch": float(epoch),
-                "train_loss": round(mean_loss, 4),
-                "val_auroc": round(val_auroc, 4),
-            }
-        )
-
-        if val_auroc >= best_val_auroc:
-            best_val_auroc = val_auroc
-            if model.backend == "numpy":
-                best_numpy_state = (
-                    model.w_skip.copy(),
-                    model.w1.copy(),
-                    model.b1.copy(),
-                    model.w2.copy(),
-                    model.b2,
-                )
-            if tmp_ckpt is not None:
-                model.save_checkpoint(tmp_ckpt)
-
-    if model.backend == "numpy":
-        model.w_skip, model.w1, model.b1, model.w2, model.b2 = best_numpy_state
-    elif tmp_ckpt is not None and tmp_ckpt.exists():
-        model.load_checkpoint(tmp_ckpt)
-
-    return model, history
-
-
-def run_training_pipeline(
-    manifest_path: str | Path,
-    output_dir: str | Path = "outputs",
-    checkpoint_dir: str | Path = "checkpoints",
-    mask_cache_dir: str = "data/masks",
-    epochs: int = 25,
-    batch_size: int = 16,
-    backend: str = "auto",
-    seed: int = 42,
+def run_baseline_experiment(
+    cohort_csv: str | Path,
+    embeddings_csv: str | Path,
+    output_dir: str | Path = "outputs/baseline_72",
+    *,
+    outer_folds: int = DEFAULT_OUTER_FOLDS,
+    inner_folds: int = DEFAULT_INNER_FOLDS,
+    repeats: int = DEFAULT_REPEATS,
+    bootstrap_samples: int = DEFAULT_BOOTSTRAPS,
+    threshold: float = DEFAULT_THRESHOLD,
+    seed: int = DEFAULT_SEED,
 ) -> dict[str, Any]:
-    """Execute end-to-end preparation, patient-level splitting, training, evaluation, and case analysis."""
-    out_path = Path(output_dir)
-    ckpt_path = Path(checkpoint_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-    ckpt_path.mkdir(parents=True, exist_ok=True)
+    """Fit/evaluate comparison models and write local performance and error-case artifacts.
 
-    records = load_manifest_csv(manifest_path)
-    train_recs, val_recs, test_recs = patient_stratified_split(
-        records, val_fraction=0.18, test_fraction=0.22, seed=seed
-    )
-
-    cfg = PreprocessConfig(mask_cache_dir=mask_cache_dir)
-    train_ds = MissedNoduleDataset(train_recs, config=cfg, augment=True, seed=seed)
-    train_eval_ds = MissedNoduleDataset(train_recs, config=cfg, augment=False, seed=seed)
-    val_ds = MissedNoduleDataset(val_recs, config=cfg, augment=False, seed=seed)
-    test_ds = MissedNoduleDataset(test_recs, config=cfg, augment=False, seed=seed)
-
-    rad_model = train_radiomics_baseline(train_eval_ds, val_ds, epochs=45, seed=seed)
-    val_y, rad_val_p, _ = _collect_dataset_predictions(rad_model, val_ds)
-    rad_thr = find_optimal_threshold(val_y, rad_val_p)
-    _, rad_test_p, test_records_ordered = _collect_dataset_predictions(rad_model, test_ds)
-    rad_eval = evaluate_predictions(test_records_ordered, rad_test_p, threshold=rad_thr, seed=seed)
-
-    mv_model = train_25d_baseline(train_eval_ds, val_ds, epochs=45, seed=seed)
-    _, mv_val_p, _ = _collect_dataset_predictions(mv_model, val_ds)
-    mv_thr = find_optimal_threshold(val_y, mv_val_p)
-    _, mv_test_p, _ = _collect_dataset_predictions(mv_model, test_ds)
-    mv_eval = evaluate_predictions(test_records_ordered, mv_test_p, threshold=mv_thr, seed=seed)
-
-    ckpt_ext = ".pt" if backend == "torch" else ".npz"
-    best_ckpt_file = ckpt_path / f"dual_scale_3d_cnn_best{ckpt_ext}"
-    cnn_model, cnn_history = train_dual_scale_3d_cnn(
-        train_ds,
-        val_ds,
-        epochs=epochs,
-        batch_size=batch_size,
-        backend=backend,
-        checkpoint_path=best_ckpt_file,
+    This function is provided for later use on the approved local data. It is not
+    called by import, tests, or the local status application.
+    """
+    cohort = load_baseline_cohort(cohort_csv)
+    frame = merge_fmcib_embeddings(cohort, embeddings_csv)
+    result = run_nested_grouped_cv(
+        frame,
+        outer_folds=outer_folds,
+        inner_folds=inner_folds,
+        repeats=repeats,
+        bootstrap_samples=bootstrap_samples,
+        c_values=DEFAULT_C_VALUES,
+        threshold=threshold,
         seed=seed,
     )
-    _, cnn_val_p, _ = _collect_dataset_predictions(cnn_model, val_ds)
-    cnn_thr = find_optimal_threshold(val_y, cnn_val_p)
-    test_y, cnn_test_p, _ = _collect_dataset_predictions(cnn_model, test_ds)
-    cnn_eval = evaluate_predictions(test_records_ordered, cnn_test_p, threshold=cnn_thr, seed=seed)
 
-    case_report = analyze_predictions_and_cases(
-        test_records_ordered,
-        cnn_test_p,
-        threshold=cnn_thr,
-        dataset=test_ds,
-        model=cnn_model,
-    )
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    result.performance.to_csv(output / "model_performance.csv", index=False)
+    result.outer_fold_metrics.to_csv(output / "auc_by_repeat.csv", index=False)
+    result.model_settings.to_csv(output / "model_settings.csv", index=False)
+    result.out_of_fold_predictions.to_csv(output / "out_of_fold_predictions.csv", index=False)
+    result.case_predictions.to_csv(output / "case_predictions.csv", index=False)
+    case_summary = summarize_error_cases(result.case_predictions)
+    case_summary.to_csv(output / "case_category_summary.csv", index=False)
 
-    svg_path = save_separation_svg(
-        test_y,
-        cnn_test_p,
-        output_path=out_path / "separation_plot.svg",
-        title="Dual-Scale 3D CNN: Missed vs. Detected Lung Nodule Separation (Test Set)",
-    )
+    for model_name, filename in (
+        ("FMCIB image (L2)", "separation_fmcib.svg"),
+        ("FMCIB image + size (L2)", "separation_fmcib_plus_size.svg"),
+        ("Size (L2)", "separation_size.svg"),
+    ):
+        cases = result.case_predictions.loc[result.case_predictions["model"].eq(model_name)]
+        save_separation_svg(
+            cases["true_label"].to_numpy(),
+            cases["mean_probability_missed"].to_numpy(),
+            output / filename,
+            title=f"{model_name}: participant-held-out predictions",
+        )
 
-    summary_payload = {
-        "split_counts": {
-            "train_nodules": len(train_recs),
-            "val_nodules": len(val_recs),
-            "test_nodules": len(test_recs),
-            "train_patients": len({r.patient_id for r in train_recs}),
-            "val_patients": len({r.patient_id for r in val_recs}),
-            "test_patients": len({r.patient_id for r in test_recs}),
+    summary = {
+        "cohort": "reviewed-baseline nodules",
+        "label_mapping": {"missed_baseline": 1, "reported_baseline": 0},
+        "cohort_size": int(len(frame)),
+        "participants": int(frame["participant_id"].nunique()),
+        "missed_nodules": int(frame["group"].eq("missed_baseline").sum()),
+        "reported_nodules": int(frame["group"].eq("reported_baseline").sum()),
+        "image_encoder": "FMCIB pretrained; frozen weights; 4096-dimensional CT embedding",
+        "validation": {
+            "outer_grouped_folds": outer_folds,
+            "inner_grouped_folds": inner_folds,
+            "repeats": repeats,
+            "participant_bootstrap_draws": bootstrap_samples,
+            "threshold": threshold,
+            "seed": seed,
+            "regularization_C_values": list(DEFAULT_C_VALUES),
         },
-        "models": {
-            "dual_scale_3d_cnn": cnn_eval.to_dict(),
-            "multiview_25d_baseline": mv_eval.to_dict(),
-            "radiomics_3d_baseline": rad_eval.to_dict(),
-        },
-        "radiomics_top_feature_weights": rad_model.get_feature_importances(),
-        "training_history": cnn_history,
-        "artifacts": {
-            "checkpoint": str(best_ckpt_file),
-            "separation_svg": str(svg_path),
-        },
+        "interpretation_limit": (
+            "Internal participant-grouped cross-validation only. Labels are retrospective "
+            "baseline report status, not confirmed perceptual errors, cancer diagnoses, "
+            "or evidence of clinical utility."
+        ),
+        "model_performance": json.loads(result.performance.to_json(orient="records")),
+        "artifacts": [
+            "model_performance.csv",
+            "auc_by_repeat.csv",
+            "model_settings.csv",
+            "out_of_fold_predictions.csv",
+            "case_predictions.csv",
+            "case_category_summary.csv",
+            "separation_fmcib.svg",
+            "separation_fmcib_plus_size.svg",
+            "separation_size.svg",
+        ],
     }
-
-    (out_path / "evaluation_summary.json").write_text(
-        json.dumps(summary_payload, indent=2), encoding="utf-8"
-    )
-    (out_path / "case_analysis_report.json").write_text(
-        json.dumps(case_report.to_dict(), indent=2), encoding="utf-8"
-    )
-
-    return {
-        "summary": summary_payload,
-        "case_analysis": case_report.to_dict(),
-    }
+    (output / "run_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Train and evaluate baseline CT models for missed vs. detected lung nodules."
+        description="Evaluate pretrained FMCIB CT embeddings on the reviewed-baseline cohort"
     )
     parser.add_argument(
-        "--manifest",
-        type=str,
-        required=True,
-        help="Path to clinical CT nodule manifest CSV (including volume_path and optional mask_path / mask_url).",
+        "--cohort-csv", required=True, help="72-row reviewed baseline analysis table"
     )
-    parser.add_argument("--output-dir", type=str, default="outputs")
-    parser.add_argument("--checkpoint-dir", type=str, default="checkpoints")
-    parser.add_argument("--mask-cache-dir", type=str, default="data/masks")
-    parser.add_argument("--epochs", type=int, default=25)
-    parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--backend", type=str, default="auto", choices=["auto", "numpy", "torch"])
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--embeddings-csv", required=True, help="FMCIB observation_id + pred_0..pred_4095"
+    )
+    parser.add_argument("--output-dir", default="outputs/baseline_72")
+    parser.add_argument("--outer-folds", type=int, default=DEFAULT_OUTER_FOLDS)
+    parser.add_argument("--inner-folds", type=int, default=DEFAULT_INNER_FOLDS)
+    parser.add_argument("--repeats", type=int, default=DEFAULT_REPEATS)
+    parser.add_argument("--bootstrap-samples", type=int, default=DEFAULT_BOOTSTRAPS)
+    parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     args = parser.parse_args()
 
-    run_training_pipeline(
-        manifest_path=args.manifest,
-        output_dir=args.output_dir,
-        checkpoint_dir=args.checkpoint_dir,
-        mask_cache_dir=args.mask_cache_dir,
-        epochs=args.epochs,
-        batch_size=args.batch_size,
-        backend=args.backend,
+    summary = run_baseline_experiment(
+        args.cohort_csv,
+        args.embeddings_csv,
+        args.output_dir,
+        outer_folds=args.outer_folds,
+        inner_folds=args.inner_folds,
+        repeats=args.repeats,
+        bootstrap_samples=args.bootstrap_samples,
+        threshold=args.threshold,
         seed=args.seed,
+    )
+    print(
+        f"Wrote participant-grouped evaluation for {summary['cohort_size']} nodules to "
+        f"{Path(args.output_dir).resolve()}"
     )
 
 

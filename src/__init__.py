@@ -1,69 +1,32 @@
-"""Baseline CT lung nodule analysis package for distinguishing missed vs. detected nodules."""
+"""Python baseline for reviewed-baseline missed-vs-reported lung nodules."""
 
 from src.dataset import (
-    MissedNoduleDataset,
-    NoduleManifestRecord,
-    load_manifest_csv,
-    patient_stratified_kfold,
-    patient_stratified_split,
-    save_manifest_csv,
+    BASELINE_GROUP_LABELS,
+    EXPECTED_BASELINE_COUNTS,
+    load_baseline_cohort,
+    merge_fmcib_embeddings,
+    prepare_fmcib_input,
+    validate_baseline_cohort,
 )
-from src.evaluate import (
-    EvaluationReport,
-    compute_binary_metrics,
-    evaluate_predictions,
-)
-from src.explainability import (
-    CaseAnalysisReport,
-    analyze_predictions_and_cases,
-    compute_3d_saliency_map,
-    save_separation_svg,
-)
-from src.models import (
-    DualScale3DCNN,
-    MultiView25DBaseline,
-    RadiomicsBaselineModel,
-    extract_3d_radiomics_features,
-)
-from src.preprocessing import (
-    NoduleSampleCrops,
-    PreprocessConfig,
-    augment_3d_crops,
-    download_mask_file,
-    extract_multiscale_nodule_crops,
-    load_ct_volume,
-    load_mask_volume,
-    resample_mask_isotropic,
-    resample_volume_isotropic,
-    window_and_normalize_hu,
-)
+from src.evaluate import binary_metrics, run_nested_grouped_cv
+from src.fmcib import extract_fmcib_embeddings
+from src.models import FMCIB_FEATURE_COLUMNS, build_model_inputs, make_logistic_pipeline
+from src.preprocessing import download_mask_file, load_mask_centroid_lps, world_center_lps_from_mask
 
 __all__ = [
-    "PreprocessConfig",
-    "NoduleSampleCrops",
+    "BASELINE_GROUP_LABELS",
+    "EXPECTED_BASELINE_COUNTS",
+    "FMCIB_FEATURE_COLUMNS",
+    "load_baseline_cohort",
+    "validate_baseline_cohort",
+    "prepare_fmcib_input",
+    "merge_fmcib_embeddings",
+    "extract_fmcib_embeddings",
+    "world_center_lps_from_mask",
+    "load_mask_centroid_lps",
     "download_mask_file",
-    "load_ct_volume",
-    "load_mask_volume",
-    "resample_volume_isotropic",
-    "resample_mask_isotropic",
-    "window_and_normalize_hu",
-    "extract_multiscale_nodule_crops",
-    "augment_3d_crops",
-    "NoduleManifestRecord",
-    "MissedNoduleDataset",
-    "save_manifest_csv",
-    "load_manifest_csv",
-    "patient_stratified_split",
-    "patient_stratified_kfold",
-    "extract_3d_radiomics_features",
-    "RadiomicsBaselineModel",
-    "MultiView25DBaseline",
-    "DualScale3DCNN",
-    "EvaluationReport",
-    "compute_binary_metrics",
-    "evaluate_predictions",
-    "CaseAnalysisReport",
-    "compute_3d_saliency_map",
-    "analyze_predictions_and_cases",
-    "save_separation_svg",
+    "build_model_inputs",
+    "make_logistic_pipeline",
+    "binary_metrics",
+    "run_nested_grouped_cv",
 ]

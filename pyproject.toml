@@ -5,23 +5,30 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "missed-lung-nodule-baseline"
 version = "0.1.0"
-description = "Baseline 3D CT analysis models to distinguish missed vs. detected lung nodules from clinical CT images"
+description = "Pretrained FMCIB analysis for reviewed baseline lung nodules"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12,<3.13"
 dependencies = [
     "numpy>=1.24",
+    "pandas>=2.2,<4",
+    "scikit-learn>=1.8,<2",
 ]
 
 [project.optional-dependencies]
 medical = [
-    "nibabel>=5.0",
-    "SimpleITK>=2.3",
+    "nibabel>=5.4,<6",
 ]
-torch = [
+fmcib = [
     "torch>=2.1",
+    "monai>=1.3",
+    "foundation-cancer-image-biomarker",
+]
+web = [
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
 ]
 dev = [
-    "pytest>=8.0",
+    "pytest>=8,<10",
     "ruff>=0.5",
 ]
 

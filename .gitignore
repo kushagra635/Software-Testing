@@ -22,6 +22,10 @@ env/
 # Model checkpoints, datasets, and generated outputs
 checkpoints/
 outputs/
+work/
+data/
+results/
+models/
 data/raw/
 data/processed/
 *.nii
@@ -30,3 +34,4 @@ data/processed/
 *.pt
 *.pth
 *.npz
+*.joblib

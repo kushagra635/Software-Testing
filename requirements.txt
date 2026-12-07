@@ -1,6 +1,7 @@
 numpy>=1.24
-nibabel>=5.0
-SimpleITK>=2.3
+pandas>=2.2,<4
+scikit-learn>=1.8,<2
+nibabel>=5.4,<6
 pytest>=8.0
-# Optional deep learning accelerator backend (automatic fallback to NumPy 3D backend if absent):
-# torch>=2.1
+# FMCIB extraction is optional and requires the project's matching FMCIB package,
+# PyTorch/MONAI runtime, and separately restored official model weights.
