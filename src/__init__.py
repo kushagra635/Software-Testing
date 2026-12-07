@@ -6,6 +6,7 @@ from src.dataset import (
     load_baseline_cohort,
     merge_fmcib_embeddings,
     prepare_fmcib_input,
+    select_reviewed_baseline_cohort,
     validate_baseline_cohort,
 )
 from src.evaluate import binary_metrics, run_nested_grouped_cv
@@ -20,6 +21,7 @@ __all__ = [
     "load_baseline_cohort",
     "validate_baseline_cohort",
     "prepare_fmcib_input",
+    "select_reviewed_baseline_cohort",
     "merge_fmcib_embeddings",
     "extract_fmcib_embeddings",
     "world_center_lps_from_mask",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -96,6 +97,50 @@ def load_baseline_cohort(cohort_csv: str | Path, strict_counts: bool = True):
     return validate_baseline_cohort(frame, strict_counts=strict_counts)
 
 
+def select_reviewed_baseline_cohort(
+    reviewed_csv: str | Path,
+    output_csv: str | Path | None = None,
+):
+    """Apply the handoff's mask-review exclusions and predetermined duplicate choices.
+
+    Accepts the 89-row source `reviewed_baseline_nodules.csv` or the already
+    prepared 72-row analysis table. Excluded masks and the five specified
+    duplicate rows are never silently retained.
+    """
+    frame = _read_csv(reviewed_csv, participant_as_text=True)
+    required = {"nodule_id", "participant_id", "group", "mask_decision", "mask_file"}
+    missing = required - set(frame.columns)
+    if missing:
+        raise ValueError(f"Reviewed baseline table is missing columns: {sorted(missing)}")
+    frame["nodule_id"] = frame["nodule_id"].astype(str)
+    frame["participant_id"] = frame["participant_id"].astype(str)
+
+    reviewed = frame.loc[frame["mask_decision"].isin(["accept", "edit"])].copy()
+    observed_ids = set(reviewed["nodule_id"])
+    present_removed = set(DUPLICATE_ROW_KEEP) & observed_ids
+    if present_removed:
+        missing_retained = {
+            DUPLICATE_ROW_KEEP[nodule_id]
+            for nodule_id in present_removed
+            if DUPLICATE_ROW_KEEP[nodule_id] not in observed_ids
+        }
+        if missing_retained:
+            raise ValueError(
+                f"Duplicate table lacks prespecified retained rows: {sorted(missing_retained)}"
+            )
+        reviewed = reviewed.loc[~reviewed["nodule_id"].isin(DUPLICATE_ROW_KEEP)].copy()
+    elif not set(DUPLICATE_ROW_KEEP.values()).issubset(observed_ids):
+        raise ValueError("Reviewed table lacks one or more prespecified retained duplicate rows")
+
+    reviewed = reviewed.reset_index(drop=True)
+    reviewed = validate_baseline_cohort(reviewed, strict_counts=True)
+    if output_csv is not None:
+        output = Path(output_csv)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        reviewed.to_csv(output, index=False)
+    return reviewed
+
+
 def _resolve_under(root: str | Path, value: str, kind: str) -> Path:
     raw_path = Path(value)
     if raw_path.is_absolute():
@@ -106,6 +151,43 @@ def _resolve_under(root: str | Path, value: str, kind: str) -> Path:
     if not resolved.is_file():
         raise FileNotFoundError(f"{kind} file not found: {resolved}")
     return resolved
+
+
+@lru_cache(maxsize=4)
+def _nifti_suffix_index(root: str) -> dict[tuple[str, ...], tuple[Path, ...]]:
+    """Index NIfTI file suffixes once for dataset exports with an extra wrapper folder."""
+    base = Path(root)
+    matches: dict[tuple[str, ...], list[Path]] = {}
+    for pattern in ("*.nii", "*.nii.gz"):
+        for path in base.rglob(pattern):
+            key = tuple(path.parts[-3:])
+            matches.setdefault(key, []).append(path.resolve())
+    return {key: tuple(value) for key, value in matches.items()}
+
+
+def resolve_ct_path(root: str | Path, value: str) -> Path:
+    """Resolve a CT path using the OrganizedData suffix-matching convention.
+
+    The table's ``ct_path`` is normally relative to the dataset root. When a
+    source export adds a wrapper directory, match the final participant/study/
+    filename triplet as ``open_nodule_data.find_ct`` does; reject ambiguous
+    matches instead of silently choosing a scan.
+    """
+    base = Path(root).resolve()
+    raw_path = Path(value)
+    direct = raw_path if raw_path.is_absolute() else base / raw_path
+    if direct.is_file():
+        return direct.resolve()
+
+    suffix = tuple(raw_path.parts[-3:])
+    if len(suffix) != 3:
+        raise FileNotFoundError(f"CT path not found: {direct}")
+    found = _nifti_suffix_index(str(base)).get(suffix, ())
+    if len(found) == 1:
+        return found[0]
+    if len(found) > 1:
+        raise ValueError(f"CT path suffix is ambiguous ({len(found)} matches): {suffix}")
+    raise FileNotFoundError(f"CT path not found under {base}: {value}")
 
 
 def prepare_fmcib_input(
@@ -123,7 +205,13 @@ def prepare_fmcib_input(
     baseline CT path. Labels, participant IDs, mask voxels, and radiomics are not
     written to the FMCIB input manifest; the mask is reduced to an LPS center.
     """
-    cohort = load_baseline_cohort(cohort_csv, strict_counts=strict_counts)
+    cohort = (
+        select_reviewed_baseline_cohort(cohort_csv)
+        if strict_counts
+        else validate_baseline_cohort(
+            _read_csv(cohort_csv, participant_as_text=True), strict_counts=False
+        )
+    )
     masks = _read_csv(masks_csv, participant_as_text=True)
     required_mask_columns = {
         "group",
@@ -163,7 +251,7 @@ def prepare_fmcib_input(
             raise ValueError(f"Cohort and mask index disagree for {row_data['nodule_id']}")
 
         mask_path = _resolve_under(mask_root, index_mask, "Reviewed mask")
-        ct_path = _resolve_under(ct_root, str(row_data["ct_path"]), "Baseline CT")
+        ct_path = resolve_ct_path(ct_root, str(row_data["ct_path"]))
         center_x, center_y, center_z = load_mask_centroid_lps(mask_path, ct_path)
         rows.append(
             {

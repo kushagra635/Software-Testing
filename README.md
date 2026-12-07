@@ -1,78 +1,87 @@
-# Baseline CT image model: missed vs. reported nodules
+# Nodule Signal Lab
 
-This repository contains the Python workflow for the **72-row reviewed-baseline cohort** selected from the project handoff. It uses a pretrained FMCIB image encoder to represent CT crops and evaluates whether those image-derived features separate nodules absent from the original baseline report from nodules reported on that same baseline scan.
+Local research dashboard and model workflow for the lung-nodule science fair project. It combines Shreyas’s `OrganizedData` phenotype tables/viewer with Prakhar’s existing 72-nodule baseline-model results and Kush’s explicit FMCIB extraction/evaluation pipeline.
 
-## Cohort and interpretation
+## Use the supplied sources correctly
 
-The handoff describes two separate cohorts; they must not be merged:
+The source repositories describe two different cohorts. This application keeps them separate:
 
-- **Selected here — reviewed baseline:** 72 nodules (12 missed, 60 reported), 45 participants. Masks were accepted or edited by review; 12 additional masks were excluded and five duplicate-lesion rows were removed by prespecified decisions. This is the cohort whose image timepoint matches the missed/reported comparison.
-- **Separate main-plan follow-up cohort:** 152 lesions (22 pseudo-new, 130 truly-new) on follow-up CT. Its labels and timepoint differ, so it is not used by this code path.
+| Application area | Cohort | Use |
+|---|---|---|
+| **Kush AI workflow** | 72 reviewed baseline nodules: 12 missed, 60 reported; 45 participants | Selected for the same-scan image-model question. Excludes 12 rejected masks and applies the five prespecified duplicate-lesion decisions. |
+| **Shreyas phenotype page** | 152 follow-up lesions: 22 pseudo-new, 130 truly-new; 122 participants | Separate descriptive cohort from the main plan. Its features describe follow-up images; they do not represent the scan at which a nodule was missed. |
 
-“Missed” is the retrospective baseline-report group, not a confirmed perceptual error. The model scores an **already located nodule**; it is not a full-CT nodule detector, cancer classifier, or clinically validated tool.
+“Missed” is retrospective baseline-report status—not a diagnosis or confirmed perceptual error. The model scores a **known, localized nodule crop**; it does not search a full CT for all possible nodules or establish clinical utility.
 
-The handoff’s existing baseline analysis found no radiomics feature significant after FDR correction. Its exploratory participant-grouped results were AUC 0.622 (95% participant-bootstrap CI 0.541–0.720) for radiomics and 0.585 (0.440–0.739) for size; the paired difference was 0.036 (−0.142–0.228). At threshold 0.5, radiomics sensitivity was 9.3% and specificity 92.0%; the radiomics Brier score was 0.165 versus 0.144 for size. These are **existing radiomics/size results, not FMCIB results**. This repository provides code to evaluate FMCIB on the baseline cohort; no new model results are claimed here.
+The earlier cohort clarification selected the 72-row reviewed-baseline set for Kush’s same-scan image-model question. The supplied SEFH plan and Shreyas project materials also describe the 152-row follow-up study as the main project cohort. Before final sponsor approval or trifold claims, confirm which cohort/timepoint the teacher approves as the primary endpoint; never pool the two cohorts.
 
-## Image preparation and model
+## Launch the dashboard
 
-1. Use the paired **baseline CT** path from the cohort’s mask index and preserve its recorded image geometry. The CT source is clipped to −1000…1000 HU by the dataset release.
-2. Use the reviewed mask only to compute a physical nodule-center coordinate and validate that it maps inside the paired scan. Convert NIfTI RAS coordinates to the FMCIB input’s LPS convention. The mask itself is **not** supplied as a classifier channel.
-3. Use the official pretrained FMCIB pipeline to extract a fixed 4,096-value embedding from the nodule-centered CT crop. FMCIB owns its crop, intensity, and resampling transforms; this code does not add a competing HU window or fine-tune its encoder.
-4. Fit an L2-regularized logistic regression on FMCIB embeddings. Compare it with log mask-equivalent diameter, the existing 181-feature mask radiomics model (L1, fold-local |r| ≥ 0.90 pruning with size protected), and image-plus-size models. All imputing, scaling, correlation pruning, and regularization selection occur inside the training folds.
+The dashboard uses the local read-only checkout at `C:\Users\Adity\Desktop\OrganizedData` by default. Override it with `ORGANIZED_DATA_ROOT`. Other optional path settings are `LUNG_HANDOFF_ZIP`, `LUNG_SCI_FAIR_DATA_ROOT`, `LUNG_MISSED_NODULES_ROOT`, and `FMCIB_WEIGHTS_PATH`. Install the web extra, then run:
 
-The cohort tables, CT scans, reviewed masks, FMCIB weights, and generated outputs belong outside Git. The handoff ZIP contains mask/table exports but not the full CT scans or DVC-restored model weights. Obtain the approved local data and weights through the project’s documented DVC workflow before running extraction.
-
-Sources used by the project handoff include Gong et al., *NLST-New-lesion-LongCT*, TCIA (2025), doi:10.7937/eyvh-ag54; Pai et al., *Foundation model for cancer imaging biomarkers*, *Nature Machine Intelligence* (2024), doi:10.1038/s42256-024-00807-9; and the TRIPOD+AI reporting guidance (2024), doi:10.1136/bmj-2023-078378. The handoff notes that no external validation or mask-perturbation reliability study is available.
-
-## Python modules
-
-- `src/preprocessing.py` — validated mask centroid calculation, NIfTI geometry checks, RAS-to-LPS conversion, and optional mask download helper.
-- `src/dataset.py` — strict 72-row cohort validation, reviewed-mask/CT pairing, label-free FMCIB input generation, and embedding-table validation.
-- `src/fmcib.py` — CLI for preparing CT-center inputs and calling the official frozen FMCIB encoder.
-- `src/models.py` — size/radiomics/FMCIB input definitions and fold-local logistic-regression pipeline construction.
-- `src/evaluate.py` — repeated nested participant-grouped cross-validation, paired participant bootstrap intervals, and fixed-threshold metrics.
-- `src/explainability.py` — per-nodule out-of-fold error categories, trait summaries, and ROC/PR/probability-separation SVGs. FMCIB embeddings do not imply Grad-CAM pixel attribution.
-- `src/train.py` — explicit evaluation command. Importing it does not fit a model or read study data.
-- `src/app.py` — read-only local status page; it never loads CTs or runs predictions.
-
-## Prepare FMCIB features
-
-Use the 72-row output `reviewed_baseline_nodules_analysis.csv`, the corresponding `masks.csv`, and their matching CT files. For example, after restoring the project data and official FMCIB weights to local paths:
-
-```bash
-python -m src.fmcib prepare \
-  --cohort-csv /path/to/results/analysis/reviewed_baseline_nodules_analysis.csv \
-  --masks-csv /path/to/data/nodule_masks_and_radiomics/tables/masks.csv \
-  --ct-root /path/to/NLST-New-lesion-LongCT \
-  --mask-root /path/to/data/nodule_masks_and_radiomics \
-  --output-csv work/fmcib_input.csv
-
-python -m src.fmcib extract \
-  --input-csv work/fmcib_input.csv \
-  --weights /path/to/models/fmcib/model_weights.torch \
-  --output-csv work/fmcib_embeddings.csv
-```
-
-The first CSV passed to FMCIB contains only an observation key, CT path, and physical center coordinates; it contains no group label or participant ID. The embedding output contains the observation key plus `pred_0` through `pred_4095`.
-
-## Evaluate later, when the cohort inputs are ready
-
-```bash
-python -m src.train \
-  --cohort-csv /path/to/results/analysis/reviewed_baseline_nodules_analysis.csv \
-  --embeddings-csv work/fmcib_embeddings.csv \
-  --output-dir outputs/baseline_72
-```
-
-The default design matches the baseline handoff: 5 outer participant-stratified folds, 3 inner folds, 10 repeated splits, `C ∈ {0.001, 0.01, 0.1, 1.0}`, and 1,000 participant bootstrap draws. The operating threshold is fixed at 0.5. Report mean fold AUROC (not a pooled ranking across separately fitted folds), average precision, sensitivity, specificity, PPV, NPV, Brier score, uncertainty, and paired differences from the size-only comparator.
-
-Outputs include model metrics/settings, out-of-fold probabilities, one averaged held-out prediction per nodule, TP/FN/FP/TN case summaries, and separation figures. Review the case CSVs alongside the source CT/mask viewer. Interpret errors as cases for review, not explanations of radiologist behavior.
-
-## Checks and local status page
-
-```bash
-pytest
+```powershell
+python -m pip install -e ".[web]"
 python -m src.app --host 127.0.0.1 --port 8080
 ```
 
-The tests exercise code contracts only; they do not load CT data, extract embeddings, or fit models. The status page at `http://127.0.0.1:8080` only displays an already-written summary.
+Open <http://127.0.0.1:8080>. The CT Viewer page embeds OrganizedData’s existing Review, Compare, Plots, and Evaluation viewer and its packaged 6 cm case crops. Only the viewer browser and its canonical viewer assets are served; the app does not expose the repository’s `.git` folder or other files. The app binds to loopback by default.
+
+### Dashboard pages
+
+- **Overview:** cohort counts, data readiness, current baseline benchmark, and explicit status of missing full CTs/weights.
+- **Shreyas · phenotype:** corrected 22/130 conventional comparisons, effect-size context, and the separate historical whole-scan detector match rates.
+- **Prakhar · baseline:** existing nested participant-grouped model metrics and radiomics feature-selection stability for 72 rows.
+- **Right / wrong cases:** case categories from archived out-of-fold predictions, linked to the local viewer for image review.
+- **CT viewer:** original NiiVue Review/Compare/Plots/Evaluation experience; no duplicate copy of its assets is committed here.
+- **Kush · AI workflow:** checks local prerequisites and enables an explicit background FMCIB workflow only when the CT root, reviewed masks, approved checkpoint, and Python packages are present.
+- **Methods & limits:** cohort definitions, image preparation, evaluation, and interpretation boundaries.
+
+## Model and image preparation
+
+The baseline image model uses the official **pretrained FMCIB encoder** with frozen weights. Each reviewed mask locates the nodule center and checks that it maps into its paired baseline CT; the mask is not sent as an extra classifier channel. The FMCIB API receives the image path and physical LPS center and applies its own crop/intensity transforms. The classifier is L2-regularized logistic regression on 4,096 image-derived features—no 3D CNN fine-tuning on only 12 missed nodules.
+
+The evaluation compares FMCIB, size-only, radiomics-only, and combined models. It uses 5 outer participant-stratified folds, 3 inner folds, 10 repeats, training-fold-only imputation/scaling/feature filtering/C selection, 1,000 participant bootstrap draws, and a fixed 0.5 operating threshold. Outputs include AUROC/AP, sensitivity, specificity, PPV/NPV, Brier score, paired AUC difference vs size, out-of-fold case probabilities, TP/FN/FP/TN summaries, and separation figures. AUROC is averaged within fitted test folds rather than pooled across different fold models.
+
+## Existing results shown in the app
+
+The handoff’s **72-row radiomics/size** baseline result is existing work, not a result generated by this software run: radiomics AUROC 0.622 (95% participant-bootstrap CI 0.541–0.720), size AUROC 0.585 (0.440–0.739), paired difference 0.036 (−0.142–0.228). At 0.5, radiomics sensitivity was 9.3% and specificity 92.0%. The archived radiomics OOF probabilities yield 1 TP, 11 FN, 4 FP, and 56 TN when each nodule’s ten repeated held-out probabilities are averaged before thresholding. The historical evaluation’s mean fold sensitivity/specificity are a different aggregation and remain displayed separately.
+
+No baseline FMCIB embeddings/results are included in the handoff. The handoff includes 152-row **follow-up** FMCIB results (AUC 0.52, CI 0.40–0.62); the app marks those as a different cohort/timepoint and does not present them as Kush’s baseline-model result.
+
+The SEFH plan also mentions marking candidate locations. The source handoff reports a separate exploratory MONAI detector on follow-up scans: at score 0.02 it matched 13/22 pseudo-new points and 106/130 truly-new points (adjusted odds ratio 0.32, 95% CI 0.13–0.78). This is not a baseline classifier result, unmatched boxes were not exhaustively reviewed, and it does not provide whole-scan false positives per scan. The app labels it supplementary; do not merge it with the 72-row same-scan baseline model.
+
+## Run the FMCIB pipeline later
+
+The handoff includes reviewed masks and tables, but not the full CT scans or DVC-restored FMCIB checkpoint. The CT directory named in the handoff is not currently present on this machine. A local subset contains 23/72 matched baseline scans (12 missed, 11 reported across 14 participants); it is selected around missed cases and is **not** an unbiased training/evaluation cohort. Restore the complete authorized baseline CT set and official weights before starting the workflow. The app/workflow takes `reviewed_baseline_nodules.csv` (89 reviewed rows), applies the accepted/edited filter and prespecified five duplicate decisions, and validates the resulting 72-row 12/60 cohort.
+
+The **Prepare 72-row cohort CSV** button performs only that table-level filter/deduplication and writes the derived table under ignored `work/`. It does not read scan voxels or train a model. The full FMCIB button stays disabled until path coverage is 72/72 and the approved checkpoint/runtime are detected.
+
+The dashboard has path fields and a **Run FMCIB + grouped evaluation** button. It is disabled until prerequisites are detected. Run the same full workflow from the command line with:
+
+```powershell
+python -m pip install -e ".[medical,fmcib,web]"
+python -m src.workflow `
+  --organized-data-root "C:\path\to\OrganizedData" `
+  --ct-root "C:\path\to\NLST-New-lesion-LongCT" `
+  --weights "C:\path\to\models\fmcib\model_weights.torch" `
+  --output-root .
+```
+
+Generated inputs, embeddings, checkpoints, and reports are ignored by Git. Never commit the source CTs, masks, or generated medical data. Source tables and viewer assets in OrganizedData are treated as read-only.
+
+## Verification
+
+```powershell
+python -m pytest
+ruff check .
+```
+
+The code-contract tests do not extract FMCIB embeddings or fit a model. Historical error summaries are based on the archived out-of-fold results and are clearly labeled; no new performance is fabricated. The dashboard’s **Run** button is explicit and requires data and official weights.
+
+### Scientific limits
+
+- The baseline model has 12 positive nodules from 11 participants; intervals and case-level predictions will be uncertain.
+- Mask-derived features depend on segmentation quality; the reviewed masks were accepted/edited, but no inter-reviewer or mask-perturbation reliability study is documented.
+- Baseline missed/reported nodules were assembled through different source/localization pathways. Differences are associations, not proof of the reason for a miss.
+- There is no independent external test cohort. Results remain exploratory and are not a diagnostic tool.
+- The separate 152-row follow-up cohort and its FMCIB numbers must not be pooled with the 72-row reviewed-baseline analysis.

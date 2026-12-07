@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import importlib.util
 import numpy as np
 import pytest
 
-from src.dataset import validate_baseline_cohort
+from src.dataset import resolve_ct_path, validate_baseline_cohort
 from src.evaluate import binary_metrics
 from src.models import CorrelationFilter, FMCIB_FEATURE_COLUMNS, build_model_inputs
 from src.preprocessing import world_center_lps_from_mask
@@ -53,6 +54,17 @@ def test_mask_center_outside_paired_ct_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="outside"):
         world_center_lps_from_mask(mask, mask_affine, ct_affine, (4, 4, 4))
+
+
+def test_ct_path_resolves_the_documented_dataset_suffix(tmp_path) -> None:
+    ct = tmp_path / "NIFTI" / "201288" / "study" / "scan.nii.gz"
+    ct.parent.mkdir(parents=True)
+    ct.write_bytes(b"not read by the path resolver")
+    table_path = (
+        "data/PKG - NLST-New-lesion-LongCT/NLST-New-lesion-LongCT/NIFTI/201288/study/scan.nii.gz"
+    )
+
+    assert resolve_ct_path(tmp_path, table_path) == ct.resolve()
 
 
 def test_baseline_cohort_validation_keeps_two_labels_distinct() -> None:
@@ -122,3 +134,34 @@ def test_binary_metrics_at_fixed_threshold() -> None:
     assert metrics["specificity"] == pytest.approx(0.5)
     assert metrics["tp"] == 1
     assert metrics["fp"] == 1
+
+
+def test_local_dashboard_and_cohort_preparation_when_source_checkout_exists() -> None:
+    if importlib.util.find_spec("fastapi") is None or importlib.util.find_spec("httpx") is None:
+        pytest.skip("Local dashboard integration extras are not installed")
+    from fastapi.testclient import TestClient
+
+    from src.app import _organized_root, app
+
+    if _organized_root is None:
+        pytest.skip("OrganizedData collaborator checkout is not present on this machine")
+
+    client = TestClient(app)
+    dashboard = client.get("/api/dashboard")
+    assert dashboard.status_code == 200
+    payload = dashboard.json()
+    assert payload["organized_data"]["baseline"]["model_cohort"]["nodules"] == 72
+    assert payload["handoff"]["case_counts"]["Radiomics (L1)"]["FN_missed_predicted_reported"] == 11
+
+    viewer = client.get("/organized/viewer%20browser/")
+    assert viewer.status_code == 200
+    assert "Lung nodule imaging phenotype" in viewer.text
+    assert client.get("/organized/README.md").status_code == 404
+    assert client.get("/organized/.git/config").status_code == 404
+    assert client.get("/organized/viewer%20browser/%2e%2e/.git/config").status_code == 404
+
+    prepared = client.post("/api/model/prepare-cohort")
+    assert prepared.status_code == 200
+    assert prepared.json()["cohort_rows"] == 72
+    assert prepared.json()["missed"] == 12
+    assert prepared.json()["reported"] == 60
